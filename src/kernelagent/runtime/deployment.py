@@ -149,31 +149,41 @@ def validate_reply(action, request, result, plan):
     elif action == "rebuild":
         from kernelagent.evidence.verify import open_source_evidence
 
-        if set(result) != {"run_id", "deployment", "checks", "fresh_process"}:
-            raise ValueError("unexpected rebuild fields")
         with open_source_evidence(Path(request["archive"])) as (folder, proof):
             summary = load_object(folder / "summary.json")
             plan = load_object(folder / "plan.json")["result"]
-        spec = summary["deployment"]
-        settings = summary["inputs"]
-        cases = [*settings["scenarios"], settings["final"]]
-        if (result["run_id"] != proof["run_id"] or result["deployment"] != spec["candidate_id"]
-                or not isinstance(result["checks"], dict)
-                or set(result["checks"]) != {c["name"] for c in cases}):
-            raise ValueError("rebuild identity differs")
-        for case in cases:
-            name = case["name"]
-            check = result["checks"][name]
-            if check["passed"] is not True:
-                raise ValueError("failed rebuild")
-            validate_preparation(check, fingerprint([spec, plan["input_digests"][name]]), case=validation_case(plan, case),
-                                 kernel=symbol(spec["candidate_id"]))
-            verify_check(case, check, settings)
-            if not rebuilt_binary_matches(summary, name, check):
-                raise ValueError("rebuilt Triton binary differs")
-        fresh = result["fresh_process"]
-        if "failure" in fresh["observed"] or fresh != assessment(fresh["observed"], spec, plan["input_digests"]):
-            raise ValueError("invalid rebuild deployment")
+        if proof["run_id"] != plan["run_id"]:
+            raise ValueError("archive identity differs")
+        verify_rebuild(result, summary, plan)
+
+
+def verify_rebuild(result, summary, plan):
+    """Apply the same dispatch, correctness and fresh-process checks on replay."""
+    from kernelagent.runtime.inductor import validate_preparation
+    from kernelagent.runtime.trials import verify_check
+
+    if set(result) != {"run_id", "deployment", "checks", "fresh_process"}:
+        raise ValueError("unexpected rebuild fields")
+    spec = summary["deployment"]
+    settings = summary["inputs"]
+    cases = [*settings["scenarios"], settings["final"]]
+    if (not summary["recommended"] or result["run_id"] != plan["run_id"] or result["deployment"] != spec["candidate_id"]
+            or not isinstance(result["checks"], dict)
+            or set(result["checks"]) != set(plan["input_digests"]) or set(result["checks"]) != {c["name"] for c in cases}):
+        raise ValueError("rebuild identity differs")
+    for case in cases:
+        name = case["name"]
+        check = result["checks"][name]
+        if check["passed"] is not True:
+            raise ValueError("failed rebuild")
+        validate_preparation(check, fingerprint([spec, plan["input_digests"][name]]), case=validation_case(plan, case),
+                             kernel=symbol(spec["candidate_id"]))
+        verify_check(case, check, settings)
+        if not rebuilt_binary_matches(summary, name, check):
+            raise ValueError("rebuilt Triton binary differs")
+    fresh = result["fresh_process"]
+    if "failure" in fresh["observed"] or fresh != assessment(fresh["observed"], spec, plan["input_digests"]):
+        raise ValueError("invalid rebuild deployment")
 
 
 def launch(folder, entry, settings, *, candidate=None, plan=None, kernel=None, digest=None, binaries=None):
@@ -295,11 +305,11 @@ def measure(original, candidate, entry, settings, kernel=None, digest=None, bina
         if exc.kind == "numeric":
             result["detail"] = str(exc)[:300]
         return result
-    except (ImportError, OSError, RuntimeError) as exc:
+    except (ImportError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         if kernel and stage != "wrapper" and compiled.mismatch:
             return dict(failure="execution", kind="dispatch", stage=stage, scenario=label)
         detail = diagnostic(exc, stage)
-        toolchain = detail["winerror"] or isinstance(exc, (ImportError, OSError))
+        toolchain = detail["winerror"] or isinstance(exc, (ImportError, OSError, subprocess.CalledProcessError))
         return dict(failure="toolchain" if toolchain else "execution", kind=type(exc).__name__, scenario=label, **detail)
     return dict(runtime=runtime, environment=environment(), caches=caches, calls=CALLS, sampled=list(SAMPLED),
                 wrapper_ms=wrapper, cache_hits=compiled.cached, graphs=compiled.graphs, rows=rows,

@@ -133,7 +133,7 @@ def run_source_search(directory, job, source_path, inputs_path, *, measure, back
         calls = limits["max_candidates"] if model_mode != "rules" else 0
         if agent:
             prior_turns = [r["turn"] for r in journal.records() if r["role"] == "planner"]
-            calls = 2 if agent["strategy"] == "feedback" else 1
+            calls = 1 if agent["strategy"] == "planner" else 2
         model = model_settings(model_mode, timeout=75, planner_calls=calls,
                                planner_model=agent["model"] if agent else None,
                                max_tokens=1024 if agent else 1200 if proposal_plan else 512,

@@ -26,6 +26,38 @@ ARCHIVE = Path(__file__).resolve().parents[2] / "portfolio/model-transfer/eviden
 
 
 class ModelTransferTests(unittest.TestCase):
+    @unittest.skipIf(torch is None, "PyTorch required")
+    def test_call_site_integrity(self):
+        from hashlib import sha256
+        from kernelagent.capture.attention_input import pack_tensor, tensor_bytes
+        from kernelagent.studies.callsite import verify_context, verify_legacy_context
+
+        tol = {"rtol": .001, "atol": .0001}
+        logits = torch.zeros(1, 1, 49152)
+        logits[0, 0, 3] = 100
+        weight = torch.ones(4)
+        row = dict(args=[{}, pack_tensor(weight)], input=dict(dtype="float32", shape=[1,1,4]), tokens=[3,3,3])
+        capture = dict(site="a", tasks={"p": dict(rows=[row])})
+        identity = dict(key="p", scope="model-prefill", request=0, sites=["a"], candidate="native", binary=None)
+        check = dict(passed=True, max_abs_error=0, **tol)
+        site = dict(hits=1, fallback=0, weight=sha256(tensor_bytes(weight)).hexdigest(), operator=check)
+        errors = logit_check(logits, logits*1.0005, tol)
+        proof = dict(identity=identity, sites={"a": site}, binary=None, tokens=row["tokens"], restored=True,
+                     baseline_hash="aa"*32, restored_hash="aa"*32, repeat_hash="bb"*32, candidate_hash="bb"*32,
+                     peak_allocated=1000000, logits=errors, logits_max_error=errors["max_abs_error"])
+        self.assertGreater(proof["logits_max_error"], tol["atol"])
+        verify_context(proof, identity, capture, tol)
+        for key, value in [("identity", dict(identity, candidate="other")), ("restored_hash","cc"*32),
+                           ("logits_max_error",1e30), ("peak_allocated",-1), ("peak_allocated",True),
+                           ("logits",dict(errors, max_excess=float("nan"))), ("sites",{}),
+                           ("sites",{"a":dict(site,hits=0,fallback=1)})]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_context({**proof,key:value}, identity, capture, tol)
+        for error, peak in [(1e30,1), (0,-1)]:
+            with self.assertRaises(ValueError):
+                verify_legacy_context(row, dict(proof, operator=check, logits_max_error=error,
+                                                peak_allocated=peak), tol, "model-prefill")
+
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "CUDA required")
     def test_cuda_prepared_sample_starts_from_a_fresh_state(self):
         from kernelagent.benchmarking.timing import measure

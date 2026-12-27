@@ -101,8 +101,9 @@ def show_source_form(workbench):
     calibrate = backend == "triton" and st.checkbox("预校准计时批量（仅 Visible Eager，额外最多 4 对 A/A）")
     agent = None
     if backend in ("auto", "triton") and mode == "rules" and not assist:
-        agent = st.selectbox("授权发送源码和可见 GPU 事实", [None, "planner", "feedback"],
-                             format_func={None: "仅本地", "planner": "一次模型规划", "feedback": "规划加一次可选反馈"}.get)
+        agent = st.selectbox("授权发送源码和可见 GPU 事实", [None, "planner", "feedback", "cost-aware"],
+                             format_func={None: "仅本地", "planner": "一次模型规划", "feedback": "规划加一次可选反馈",
+                                          "cost-aware": "按调用和实验成本决定是否询问模型"}.get)
     if backend != "eager":
         left, right = st.columns(2)
         compile_budget = left.number_input("最多编译方案", 0, 16, value=None, placeholder="单轮 1，反馈 2")

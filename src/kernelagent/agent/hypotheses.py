@@ -23,6 +23,37 @@ traffic is measured. A small grid is a reason to test a configuration, not proof
 An action's block is fixed. Only choose among the supplied keys, including stop."""
 
 
+def cost_forecast(plan, history):
+    """Scheduling estimates only. No predicted time can establish a recommendation."""
+    region = plan["agent"].get("region")
+    remaining = plan["limits"]["max_candidates"] - len(history)
+    calls = plan["compiler"]["expected_calls"]
+    # Frozen laptop priors: 46.57 s / 12 requests, ~0.5 s per Visible
+    # comparison plus up to ~1.7 s for first dispatch in the prior study.
+    forecast = dict(request_ms=3880, remaining_experiment_ms=remaining * 2200)
+    if region:
+        if (set(region) != {"entry_us", "layer_us", "share", "calls"}
+                or not all(valid_time(region[k]) and region[k] > 0 for k in ("entry_us", "layer_us"))
+                or type(region["calls"]) is not int or region["calls"] < 1
+                or region["share"] is not None and not (valid_time(region["share"]) and
+                    region["share"] == region["entry_us"] * region["calls"] / region["layer_us"] <= 1)):
+            raise ValueError("invalid visible region costs")
+        forecast["region"] = region
+    if calls and region:
+        forecast["optimistic_runtime_saving_ms"] = region["entry_us"] * calls / 1000
+    return forecast
+
+
+def cost_skip(options, forecast):
+    if len(options) == 1:
+        return "single_route"
+    horizon = forecast.get("optimistic_runtime_saving_ms")
+    if horizon is not None and horizon < forecast["request_ms"]:
+        return "short_reuse_horizon"
+    if forecast["remaining_experiment_ms"] < forecast["request_ms"]:
+        return "local_trial_cheaper"
+
+
 def call_reason(options, history, plan):
     """Return the reason for asking, or None to use the deterministic action."""
     if history:
@@ -104,6 +135,8 @@ def request(source, goal, profile, options, budget, plan, history, decisions):
                                                              "median_delta_ms", "threshold_ms", "verdict", "intervals") if k in timing})
     observed = sum(r["kernel_count"] for r in profile["rows"])
     extra = {}
+    if plan.get("contract", 0) >= 21:
+        extra["estimates"] = cost_forecast(plan, history)
     if plan.get("contract", 0) >= 19:
         extra.update(device=plan["runtime"]["device"], native_scope="Full entry including casts and affine operations; no JIT",
                      baseline="Eager; stop retains prior eligible results or original")

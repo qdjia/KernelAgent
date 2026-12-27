@@ -394,7 +394,8 @@ def verify_search(bundle, summary, names, *, publishing=False):
         verify_trial(bundle, trial, item, syntax, code, filename, plan, context, inputs, scope, pair_names, restarts)
 
     agent = plan.get("agent")
-    if "agent" in plan and (plan["contract"] < 14 or agent["strategy"] not in ("planner", "feedback")
+    if "agent" in plan and (plan["contract"] < 14 or agent["strategy"] not in ("planner", "feedback", "cost-aware")
+                            or plan["contract"] < 21 and agent["strategy"] == "cost-aware"
                             or not agent["model"] or plan["mode"] != "rules" or proposal_plan
                             or summary.get("intake", {}).get("request", {}).get("assist")):
         raise ValueError("invalid model authorization")

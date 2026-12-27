@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from benchmarks.evaluate_triton import control_spec, prepare_controls, verified_backends
+from benchmarks.evaluate_triton import check_pairs, control_spec, prepare_controls, verified_backends
 from kernelagent.analysis.graph import valid_time
 from kernelagent.benchmarking.experiment import load_object, save_result
 from kernelagent.benchmarking.graph_replay import capture
@@ -11,7 +11,7 @@ from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.benchmarking.quality import intervals
 from kernelagent.evidence.verify import open_source_evidence
 from kernelagent.runtime.inputs import alternatives, validation_case
-from kernelagent.runtime.trials import check_candidate, measure_pairs, pair_schedule, paired_statistics, verify_pair_record
+from kernelagent.runtime.trials import check_candidate, measure_pairs
 
 MODES = ("entry", "graph", "graph_copy")
 
@@ -94,9 +94,7 @@ def verify(record, spec, plan, summary):
             key = binding(spec, setup, mode, left, right)
             label = key["candidate_id"]
             pairs = record["pairs"][label]
-            for pair, (idx, phase, order) in zip(pairs, pair_schedule("visible", spec["timing"]["rounds"]), strict=True):
-                verify_pair_record(pair, f"{label}/{idx}", phase, order, key, spec["timing"]["samples"])
-            results[label] = dict(paired_statistics(pairs, quality=True), left=intervals(pairs, "baseline"),
+            results[label] = dict(check_pairs(pairs, key, spec["timing"]), left=intervals(pairs, "baseline"),
                                   right=intervals(pairs, "candidate"))
     if results.keys() != record["pairs"].keys():
         raise ValueError("unexpected graph comparison")

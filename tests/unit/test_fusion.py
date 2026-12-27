@@ -45,6 +45,23 @@ class PlanningTests(unittest.TestCase):
                                  self.plan, self.settings, CallJournal(self.root/"journal", "test"),
                                  None, payload, turn)
 
+    def test_cost_gate_only_uses_visible_and_remaining_budget(self):
+        self.plan.update(contract=21, sm_count=24, runtime={"device": "GPU"}, limits={"max_candidates": 2})
+        region = dict(entry_us=100, layer_us=1000, calls=1, share=.1)
+        self.plan["agent"].update(strategy="cost-aware", region=region)
+        options = [*self.options, dict(self.options[0], id="b")]
+        forecast = hypotheses.cost_forecast(self.plan, [])
+        self.assertEqual(hypotheses.cost_skip(self.options, forecast), "single_route")
+        self.assertEqual(hypotheses.cost_skip(options, forecast), "short_reuse_horizon")
+        self.plan["compiler"]["expected_calls"] = 100000
+        self.assertIsNone(hypotheses.cost_skip(options, hypotheses.cost_forecast(self.plan, [])))
+        self.assertEqual(hypotheses.cost_skip(options, hypotheses.cost_forecast(self.plan, [{}])), "local_trial_cheaper")
+        with patch("kernelagent.agent.decision.bounded_complete", return_value=ModelReply(json.dumps(self.answer), {})):
+            self.assertEqual(self.decide()["selected"], "stop")
+        region["private"] = 7
+        with self.assertRaises(ValueError):
+            hypotheses.cost_forecast(self.plan, [])
+
     def test_retry_and_actual_feedback_switch_are_committed(self):
         self.plan.update(contract=20, sm_count=24, runtime={"device": "GPU"}, limits={"max_candidates": 2})
         native = dict(self.options[0], id="native-softmax", strategy="native_softmax")

@@ -332,24 +332,35 @@ def logit_check(left, right, tolerance):
             "nonfinite_count": count, "tolerance": tolerance, "extrema": witnesses,
             "baseline_dtype": str(left.dtype), "candidate_dtype": str(right.dtype),
             "baseline_shape": list(left.shape), "candidate_shape": list(right.shape),
-            "baseline_token": int(left.argmax(-1).item()), "candidate_token": int(right.argmax(-1).item())}
+            "baseline_token": int(left.argmax(-1).flatten()[-1]), "candidate_token": int(right.argmax(-1).flatten()[-1])}
 
 
-def verify_errors(row, tolerance, version, phase):
+def verify_logits(row, tolerance, version, phase, dtype, width=1):
+    for role in ("baseline", "candidate"):
+        if (row[role+"_shape"] != [1, width, 49152] or row[role+"_dtype"] != "torch." + dtype):
+            raise ValueError(f"{phase}: output shape or dtype mismatch")
+        token = row[role+"_token"]
+        if type(token) is not int or not 0 <= token < 49152 or token != row["baseline_token"]:
+            raise ValueError(f"{phase}: argmax token mismatch")
+    verify_errors(row, tolerance, version, phase, fp32=dtype == "float32")
+
+
+def verify_errors(row, tolerance, version, phase, *, fp32=False):
     # Mirror the separate FP32 multiply, add and subtract in logit_check, without importing torch.
     rtol, atol = c_float(tolerance["rtol"]).value, c_float(tolerance["atol"]).value
 
     def allowed(reference):
         return c_float(atol + c_float(rtol * abs(reference)).value).value
 
+    limit, fmt = (float.fromhex("0x1.fffffep127"), "f") if fp32 else (FP16_MAX, "e")
     maximum = row["max_abs_error"]
     if (row["passed"] is not True or type(maximum) not in (int, float)
-            or not 0 <= maximum <= min(2 * FP16_MAX, allowed(FP16_MAX))):
+            or not 0 <= maximum <= min(2 * limit, allowed(limit))):
         raise ValueError(f"{phase}: numerical verification failed")
     if version == 1:
         return
     excess = row["max_excess"]
-    lower = c_float(maximum - allowed(FP16_MAX)).value
+    lower = c_float(maximum - allowed(limit)).value
     upper = c_float(maximum - atol).value
     if (row["tolerance"] != tolerance or type(row["nonfinite_count"]) is not int or row["nonfinite_count"] != 0
             or type(excess) not in (int, float) or not lower <= excess <= min(0, upper)):
@@ -366,9 +377,9 @@ def verify_errors(row, tolerance, version, phase):
             raise ValueError(f"{phase}: invalid numerical witness")
         index, left, right = witness
         if (type(index) is not int or not 0 <= index < math.prod(row["baseline_shape"])
-                or any(type(x) not in (float, int) or not -FP16_MAX <= x <= FP16_MAX
-                       or struct.unpack("e", struct.pack("e", x))[0] != x for x in (left, right))):
-            raise ValueError(f"{phase}: invalid FP16 witness")
+                or any(type(x) not in (float, int) or not -limit <= x <= limit
+                       or struct.unpack(fmt, struct.pack(fmt, x))[0] != x for x in (left, right))):
+            raise ValueError(f"{phase}: invalid numerical witness")
         error = c_float(abs(left - right)).value
         margin = c_float(error - allowed(left)).value
         if (error > maximum or margin > excess or (error, margin)[i] != (maximum, excess)[i]
@@ -474,13 +485,7 @@ def verify_workload(plan, report, role, *, greedy):
             hits += hit
             if report["dispatch_by_phase"][phase] != {"candidate": int(hit), "fallback": int(not hit)}:
                 raise ValueError(f"{phase}: dispatch differs from domain")
-            if (row["baseline_shape"] != row["candidate_shape"] or row["baseline_shape"] != [1, 1, 49152]
-                    or row["baseline_dtype"] != row["candidate_dtype"] or row["baseline_dtype"] != "torch." + plan["dtype"]):
-                raise ValueError(f"{phase}: output shape or dtype mismatch")
-            verify_errors(row, plan["logit_tolerance"], version, phase)
-            if (type(row["baseline_token"]) is not int or type(row["candidate_token"]) is not int
-                    or row["candidate_token"] != row["baseline_token"] or not 0 <= row["baseline_token"] < 49152):
-                raise ValueError(f"{phase}: argmax token mismatch")
+            verify_logits(row, plan["logit_tolerance"], version, phase, plan["dtype"])
             predictions.append(row["baseline_token"])
         totals = {"candidate": hits, "fallback": len(labels) - hits}
         if report["fixed_calls"] != totals:

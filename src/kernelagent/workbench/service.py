@@ -120,7 +120,7 @@ class Workbench:
                       model_proposal=False, holdouts=(), proposal_from=None, proposal_strategy="contextual", execution_feedback=False,
                       constraints=None, probes=3, assist=False, seed=71, generation="graph", search="static",
                       backend="eager", expected_calls=None, compile_budget=None, kernel_search=None, calibrate=False, agent=None,
-                      retry_transient=True):
+                      retry_transient=True, region=None):
         from kernelagent.analysis.graph import VERSION
         from kernelagent.optimization.rules import validate_source_filename
         from kernelagent.runtime.inputs import validate_inputs
@@ -174,10 +174,12 @@ class Workbench:
         if agent:
             from kernelagent.agent.model_api import model_settings
 
-            if (agent not in ("planner", "feedback") or backend not in ("auto", "triton")
+            if (agent not in ("planner", "feedback", "cost-aware") or backend not in ("auto", "triton")
                     or mode != "rules" or model_proposal or proposal_from or assist):
                 raise ValueError("--agent requires auto/triton and separate authorization from other model modes")
             agent = dict(strategy=agent, model=model_settings("planner")["planner_model"])
+            if region is not None:
+                agent["region"] = region
             if not retry_transient:
                 agent["retry_transient"] = False
             if not agent["model"]:

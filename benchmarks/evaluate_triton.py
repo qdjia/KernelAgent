@@ -84,9 +84,14 @@ def contrasts(spec):
     return CONTRASTS + ((("eager", "native"), ("native", "triton")) if "native" in spec else ())
 
 
+def triton_trial(summary):
+    """Direct backend controls target the first Triton trial, independent of deployment."""
+    return next((t for t in summary["attempts"] if engine.symbol(t["candidate_id"])), None)
+
+
 def control_spec(plan, summary):
     case = summary["inputs"]["scenarios"][0]
-    trial = next(iter(summary["attempts"]), None)
+    trial = triton_trial(summary) if plan.get("contract", 0) >= 21 else next(iter(summary["attempts"]), None)
     kernel = engine.symbol(trial["candidate_id"]) if trial else None
     row = kernel and engine.row_anchor(kernel) is not None
     timing = {k: summary["inputs"][k] for k in TIMING} if row else TIMING
@@ -149,7 +154,7 @@ def prepare_controls(folder, summary, plan, spec):
         config = dict(spec["timing"], case=validation_case(plan, case), kernel=kernel)
         identity = fingerprint([spec, name])
         if kernel:
-            path = folder / summary["attempts"][0]["folder"] / "candidate.py"
+            path = folder / triton_trial(summary)["folder"] / "candidate.py"
             fn = load_entry(path.read_text("utf8"), path, plan["entry"], kernel=kernel)
             check, obj = engine.prepare(base, fn, args, config, identity)
         else:
@@ -233,7 +238,7 @@ def verified_backends(spec, checks, plan, summary):
             if len(bytes.fromhex(artifact)) != 32:
                 raise ValueError("invalid compiled artifact")
             if kernel:
-                visible = summary["attempts"][0]["correctness"]["visible"]
+                visible = triton_trial(summary)["correctness"]["visible"]
                 if visible["passed"] and visible["execution"]["binary"] != artifact:
                     raise ValueError("control binary differs from the visible candidate")
             artifacts[name] = artifact
@@ -242,6 +247,13 @@ def verified_backends(spec, checks, plan, summary):
         if checks["native"]["passed"]:
             artifacts["native"] = spec["native"]
     return artifacts
+
+
+def check_pairs(pairs, binding, timing):
+    schedule = pair_schedule("visible", timing["rounds"])
+    for pair, (name, phase, order) in zip(pairs, schedule, strict=True):
+        verify_pair_record(pair, binding["candidate_id"]+"/"+name, phase, order, binding, timing["samples"])
+    return paired_statistics(pairs, quality=True)
 
 
 def verify_direct(direct, plan, summary):

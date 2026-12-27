@@ -11,17 +11,15 @@ from uuid import uuid4
 
 from benchmarks.agent_metrics import best_observed, results
 from benchmarks.evaluate_backend import rotate
-from benchmarks.evaluate_triton import CONTRACT, ROW_TIMING, TIMING, WARM_TIMING, contrast, verify_direct
+from benchmarks.evaluate_triton import CONTRACT, ROW_TIMING, TIMING, WARM_TIMING, contrast, triton_trial, verify_direct
 from kernelagent.agent.hypotheses import GUIDED, PROMPT
 from kernelagent.agent.model_api import model_settings
 from kernelagent.benchmarking.costs import CACHES, assessment
 from kernelagent.benchmarking.experiment import load_object, save_result
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.evidence.verify import open_source_evidence
-from kernelagent.runtime.deployment import launch, rebuilt_binary_matches
-from kernelagent.runtime.inputs import validation_case
-from kernelagent.runtime.trials import verify_check
-from kernelagent.runtime.inductor import policy, symbol, validate_preparation
+from kernelagent.runtime.deployment import launch, verify_rebuild
+from kernelagent.runtime.inductor import policy, symbol
 from kernelagent.workbench.service import Workbench
 
 GOAL = "Reduce end-to-end entry cost vs Eager at the expected call count. Avoid unjustified experiments."
@@ -107,7 +105,14 @@ def real_study(record, contract):
             raise ValueError("repeated hidden state across independent requests")
         cases[label] = dict(source=task["source"], backend="auto", expected_calls=100000,
                             settings=dict(WARM_TIMING, scenarios=rows[:2], final=rows[2]))
-    order = [[name, 0, mode] for i, name in enumerate(cases) for mode in rotate(MODES, i)]
+        if contract >= 21:
+            region = record["profiles"][label]["regions"]
+            target = region[record["site"]]
+            cases[label].update(expected_calls=100000 if label.startswith("decode") else 1000,
+                                region=dict(entry_us=target["per_call_us"], layer_us=region["layer"]["per_call_us"],
+                                            share=target["share"], calls=target["calls"]))
+    modes = MODES + ["cost-aware"] if contract >= 21 else MODES
+    order = [[name, 0, mode] for i, name in enumerate(cases) for mode in rotate(modes, i)]
     return dict(cases=cases, order=order, limits=dict(LIMITS, kernel_search="single"), goal=GOAL,
                 contract=contract, prompt=fingerprint(GUIDED), capture=fingerprint(record),
                 metrics="worst-scene-or-one-v2")
@@ -205,7 +210,7 @@ def collect(root, task, mode, uid, target, limits, *, retry_transient):
         if not (work.job_dir(uid)/"job.json").exists():
             work.submit_source(uid, "op.py", task["source"], json.dumps(task["settings"]), "op", GOAL,
                                backend=task["backend"], expected_calls=task["expected_calls"], agent=agent,
-                               retry_transient=retry_transient, **limits)
+                               retry_transient=retry_transient, region=task.get("region"), **limits)
         elif work.status(uid)["status"] == "recoverable":
             work.resume(uid)
         if work.status(uid)["status"] != "finished":
@@ -213,25 +218,6 @@ def collect(root, task, mode, uid, target, limits, *, retry_transient):
         archive = work.run_dir(uid) / "evidence.zip"
         # status() has already verified the completed ZIP. records() checks the frozen assignment.
         archive.rename(target)
-
-
-def verify_rebuild(report, summary, plan):
-    spec = summary.get("deployment")
-    if (not spec or not summary["recommended"] or report["run_id"] != plan["run_id"]
-            or report["deployment"] != spec["candidate_id"] or set(report["checks"]) != set(plan["input_digests"])):
-        raise ValueError("rebuild differs from verified recommendation")
-    inputs = summary["inputs"]
-    for case in (*inputs["scenarios"], inputs["final"]):
-        name = case["name"]
-        check = report["checks"][name]
-        identity = fingerprint([spec, plan["input_digests"][name]])
-        validate_preparation(check, identity, case=validation_case(plan, case), kernel=spec.get("symbol"))
-        verify_check(case, check, inputs)
-        if not check["passed"] or not rebuilt_binary_matches(summary, name, check):
-            raise ValueError("rebuild not validated")
-    fresh = report["fresh_process"]
-    if fresh != assessment(fresh["observed"], spec, plan["input_digests"]):
-        raise ValueError("rebuild estimate differs")
 
 
 def records(root, live=False, first=False, local=False, rows=False, dual=False, real=False):
@@ -258,13 +244,14 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False, 
         save_result(path, dict(definition, model=model if live else None, ids=[uuid4().hex for _ in definition["order"]]))
     frozen = load_object(path)
     ids, expected = frozen.pop("ids"), frozen.pop("model")
-    max_calls = sum({"local": 0, "planner": 1, "feedback": 2}[m] for _, _, m in definition["order"])
+    max_calls = sum({"local": 0, "planner": 1, "feedback": 2, "cost-aware": 2}[m] for _, _, m in definition["order"])
     if real:
         max_calls += sum(m != "local" for _, _, m in definition["order"])
     if (definition != frozen or (live and expected != model) or len(ids) != len(set(ids))
             or len(ids) != len(definition["order"]) or max_calls > (36 if dual or real else 30 if rows else 40)):
         raise ValueError("study definition, identities or planner differ")
     ready = False
+    unavailable = 0
     environments = {}
     for uid, (label, repeat, mode) in zip(ids, frozen["order"], strict=True):
         task = frozen["cases"][label]
@@ -275,6 +262,8 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False, 
         if missing and (root / "metrics.json").exists():
             raise ValueError("missing evidence in completed study")
         if missing and (live or local):
+            if real and mode != "local" and unavailable >= 2:
+                raise RuntimeError("two consecutive service failures; inspect the endpoint before resuming")
             if mode != "local" and not first and not ready:
                 raise RuntimeError("no validated preflight; use --first for one more task or --local")
             if first and mode == "local":
@@ -287,9 +276,14 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False, 
             config = policy(task["backend"], task["expected_calls"], limits["compile_budget"],
                             version=frozen["contract"]-5, kernel_search=limits.get("kernel_search", "single"))
             agent = None if mode == "local" else dict(strategy=mode, model=expected)
+            if agent and "region" in task:
+                agent["region"] = task["region"]
             if agent and contract >= 20 and not real:
                 agent["retry_transient"] = False
             decisions = s.get("agent_decisions", [])
+            for decision in decisions:
+                audit = decision["audit"]
+                unavailable = 0 if audit["returned"] else unavailable + 1
             conditions = fingerprint([plan["environment"], plan["input_digests"], plan["runtime"], plan["graph_version"], plan["sm_count"]])
             if (proof["run_id"] != uid or s["contract"] != frozen["contract"] or plan.get("agent") != agent or plan["goal"] != GOAL
                     or plan["compiler"] != config or plan["mode"] != "rules" or plan["search"] != "feedback"
@@ -311,7 +305,7 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False, 
 
 def row_deployment(path, folder, plan, summary, live):
     """Diagnostic only. Rebuild already checked specializations, never authorize Final or publication."""
-    trial = next((t for t in summary["attempts"] if symbol(t["candidate_id"])), None)
+    trial = triton_trial(summary)
     if not trial:
         return
     binaries = {k: c["execution"]["binary"] for k, c in trial["correctness"].items() if c["passed"]}
@@ -355,6 +349,7 @@ if __name__ == "__main__":
     suite.add_argument("--dual", action="store_true", help="dependent row reductions with captured logits")
     suite.add_argument("--rows", action="store_true", help="last-axis reduction suite and independent control")
     parser.add_argument("--cache-check", action="store_true", help="require cold/reuse row diagnostics, collect with --live")
+    parser.add_argument("--brief", action="store_true", help="show verified operator decisions and costs as a short table")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--first", action="store_true", help="one missing live task only")
     group.add_argument("--local", action="store_true", help="complete deterministic controls only")
@@ -385,4 +380,14 @@ if __name__ == "__main__":
         save_result(path, report)
     if args.real and complete:
         report["best_observed"] = best_observed(report["groups"])
-    print(json.dumps(report, indent=2))
+    if args.brief:
+        print("workload mode selected worst_ratio pairs API search_ms worker_ms deployment_calls search_plus_deployment_calls")
+        for label, repeat, mode, summary in rows:
+            case = report["groups"][mode]["cases"][f"{label}-{repeat}"]
+            estimate = case["deployment"] or {}
+            print(label, mode, case["selected"] or "keep", round(case["deployed_ratio"], 3), case["pairs"],
+                  summary["costs"]["models"]["model_calls"], round(case["search_ms"]),
+                  round(summary["elapsed_current_process_ms"]), estimate.get("profitable_calls") or "-",
+                  case["research_break_even"] or "-")
+    else:
+        print(json.dumps(report, indent=2))

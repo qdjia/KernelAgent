@@ -45,6 +45,10 @@ class BackendTests(unittest.TestCase):
                         self.assertEqual(sorted(i for row in result["rows"] for i in row["activity_ids"]),
                                          list(range(len(result["activities"]))))
             self.assertEqual(len(set(counts)), 1)
+        from kernelagent.analysis.attribution import profile_regions
+        region = profile_regions(operation, {}, inputs=(x,))["regions"]["entry"]
+        self.assertEqual(region["inputs"], [{"shape": [1024], "dtype": "torch.float32"}])
+        self.assertEqual(len(region["event_us"]), 5)
 
     @unittest.skipUnless(torch.cuda.is_available() and find_spec("triton"), "CUDA compiler required")
     def test_handwritten_reference_tail(self):
@@ -97,6 +101,15 @@ class BackendTests(unittest.TestCase):
                 self.assertNotEqual(first.data_ptr(), second.data_ptr())
             with self.assertRaises(ValueError):
                 fn(x.transpose(1, 2))
+            dll = OSError("relocation")
+            dll.winerror = 623
+            for error, kind in ((dll, "dll_load"), (subprocess.CalledProcessError(1, "cc"), "toolchain")):
+                with self.subTest(kind=kind), patch.object(engine.Direct, "warmup", side_effect=error):
+                    kernel = next(k for k in fn.__globals__ if k.startswith("_ka_"))
+                    check, _ = engine.prepare(fn, fn, (x,), dict(kernel=kernel), "probe")
+                    self.assertFalse(check["passed"])
+                    self.assertEqual((check["stage"], check["kind"]), ("compile", kind))
+                    self.assertEqual(engine.failure_outcome(kind), "environment_unavailable")
 
     def test_probe_protocol(self):
         env = dict(cuda=True, compile_api=True, backends=["inductor"], triton={"triton": "test"})

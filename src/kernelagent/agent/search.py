@@ -356,7 +356,7 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
             elif stop:
                 stop = revision["reason"]
         number = len(attempts) + 1
-        authorized = agent and (number == 1 or number == 2 and agent["strategy"] == "feedback")
+        authorized = agent and (number == 1 or number == 2 and agent["strategy"] != "planner")
         if stop:
             if guided and authorized:
                 skips.append(dict(turn=number, reason=stop))
@@ -374,7 +374,12 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
             elif adaptive and history:
                 options, reason = adapt(source, catalog, options, history, model_turn, legacy=plan["contract"] == 4)
             trigger = hypotheses.call_reason(options, history, plan) if guided and authorized else None
-            if guided and authorized and not trigger:
+            forecast = (hypotheses.cost_forecast(plan, history)
+                        if trigger and agent["strategy"] == "cost-aware" else None)
+            skip = forecast and hypotheses.cost_skip(options, forecast)
+            if skip:
+                skips.append(dict(turn=number, reason=skip, estimates=forecast))
+            elif guided and authorized and not trigger:
                 skips.append(dict(turn=number, reason="failed_check" if history else "single_route"))
             elif authorized:
                 payload = hypotheses.request(source, goal, visible, options, budget, plan, history, decisions)

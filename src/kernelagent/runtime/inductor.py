@@ -1,6 +1,7 @@
 import os
 import platform
 import shutil
+import subprocess
 import sys
 from importlib import metadata, util
 from pathlib import Path
@@ -15,7 +16,7 @@ from kernelagent.optimization.native import native_candidate
 from kernelagent.runtime.inputs import MAX_WITNESSES, witness_indices
 from kernelagent.runtime.triton import Direct, launch_block, row_anchor, symbol
 
-POLICY_VERSION = 15
+POLICY_VERSION = 16
 CONFIG = dict(backend="inductor", mode="default", fullgraph=True, dynamic=False)
 
 
@@ -183,8 +184,9 @@ def prepare(base, candidate, args, settings, identity):
                 record["actual"] = "triton" if kernel else "inductor"
     except (torch.cuda.OutOfMemoryError, torch.cuda.CudaError, torch.cuda.AcceleratorError):
         raise
-    except (RuntimeError, ImportError, OSError, AssertionError, TypeError, ValueError, FailOnRecompileLimitHit) as exc:
+    except (RuntimeError, ImportError, OSError, subprocess.CalledProcessError, AssertionError, TypeError, ValueError, FailOnRecompileLimitHit) as exc:
         detail = diagnostic(exc, phase)
+        compiler_errors = (OSError, ImportError, subprocess.CalledProcessError)
         if kernel and compiled and compiled.mismatch:
             kind = "dispatch_mismatch"
         elif isinstance(exc, FailOnRecompileLimitHit):
@@ -195,7 +197,7 @@ def prepare(base, candidate, args, settings, identity):
             kind = "dll_load"
         elif isinstance(exc, TimeoutError):
             kind = "timeout"
-        elif isinstance(exc, (OSError, ImportError)) or isinstance(exc.__cause__, (OSError, ImportError)):
+        elif isinstance(exc, compiler_errors) or isinstance(exc.__cause__, compiler_errors):
             kind = "toolchain"
         elif "CUDA error:" in str(exc) or "CUDA out of memory" in str(exc):
             raise
