@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Literal, NotRequired, TypedDict
 
 from kernelagent.capture.attention_input import deployment_choice
@@ -84,7 +84,9 @@ class CallJournal:
                     record.update(status="fallback", reason="interrupted_call")
                     self.update(connection, key, record)
                 return record
-            attempted = sum(record["attempted"] for record in self.records() if record["role"] == role)
+            prior = [r for r in self.records() if r["role"] == role]
+            retry = settings.get("retry_transient") and not any("retry_reason" in r for r in prior)
+            attempted = sum(r["attempted"] for r in prior)
             record = {"turn": turn, "role": role, "model": settings[f"{role}_model"], "source": backend.source,
                       "status": "started", "attempted": True, "elapsed_ms": None, "usage": {}}
             if request:
@@ -97,7 +99,15 @@ class CallJournal:
                 return record
             started = perf_counter()
             try:
-                reply = bounded_complete(backend, role, settings, prompt, payload)
+                try:
+                    reply = bounded_complete(backend, role, settings, prompt, payload)
+                except ModelFailure as error:
+                    if not retry or not error.attempted or error.reason not in ("timeout", "http_502"):
+                        raise
+                    sleep(0.5)
+                    record["retry_reason"] = error.reason
+                    self.update(connection, key, record)
+                    reply = bounded_complete(backend, role, settings, prompt, payload)
                 record["usage"] = reply.usage
                 if request:
                     record["returned"] = True
@@ -105,7 +115,7 @@ class CallJournal:
                     record["raw_reply"] = reply.content[:12000]
                 record.update(status="validated", output=validate(json.loads(reply.content)))
             except ModelFailure as error:
-                record.update(status="fallback", reason=error.reason, attempted=error.attempted)
+                record.update(status="fallback", reason=error.reason, attempted=error.attempted or "retry_reason" in record)
             except json.JSONDecodeError:
                 record.update(status="fallback", reason="invalid_output", detail="response is not a JSON object")
             except InvalidFacts as error:
@@ -329,7 +339,7 @@ def attention_review_options(item, proposed):
 def call_metrics(calls):
     attempted = [call for call in calls if call["attempted"]]
     return {
-        "model_calls": len(attempted),
+        "model_calls": len(attempted) + sum("retry_reason" in call for call in attempted),
         "model_ms": sum(call["elapsed_ms"] or 0 for call in attempted),
         "fallbacks": {reason: sum(call.get("reason") == reason for call in calls)
                       for reason in sorted({call["reason"] for call in calls if "reason" in call})},

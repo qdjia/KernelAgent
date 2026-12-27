@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from benchmarks.agent_metrics import results
+from benchmarks.agent_metrics import best_observed, results
 from benchmarks.evaluate_backend import rotate
 from benchmarks.evaluate_triton import CONTRACT, ROW_TIMING, TIMING, WARM_TIMING, contrast, verify_direct
 from kernelagent.agent.hypotheses import GUIDED, PROMPT
@@ -92,6 +92,27 @@ def decode_heads():
     return [pack_tensor(part.contiguous())["data"] for part in logits.chunk(3)]
 
 
+def real_study(record, contract):
+    from kernelagent.capture.attention_capture import MODEL, PINNED_SHA256, REVISION
+
+    if (record["model"] != MODEL or record["revision"] != REVISION or record["assets"] != PINNED_SHA256
+            or len(set(record["prompts"])) != 3
+            or list(record["tasks"]) != ["prefill32", "decode32", "prefill16", "decode16"]):
+        raise ValueError("expected three independent requests and the pinned SmolLM2 workload")
+    cases = {}
+    for label, task in record["tasks"].items():
+        rows = [dict(name=name, seed=seed, args=row["args"]) for name, seed, row in
+                zip(("visible", "selection", "final"), (7, 11, 131), task["rows"], strict=True)]
+        if len({fingerprint(row["args"][0]) for row in rows}) != 3:
+            raise ValueError("repeated hidden state across independent requests")
+        cases[label] = dict(source=task["source"], backend="auto", expected_calls=100000,
+                            settings=dict(WARM_TIMING, scenarios=rows[:2], final=rows[2]))
+    order = [[name, 0, mode] for i, name in enumerate(cases) for mode in rotate(MODES, i)]
+    return dict(cases=cases, order=order, limits=dict(LIMITS, kernel_search="single"), goal=GOAL,
+                contract=contract, prompt=fingerprint(GUIDED), capture=fingerprint(record),
+                metrics="worst-scene-or-one-v2")
+
+
 def dual_study(path):
     if path.exists():
         settings = load_object(path)["cases"]["decode"]["settings"]
@@ -100,7 +121,7 @@ def dual_study(path):
         heads = decode_heads()
     if fingerprint(heads) != "ca8c6ebc65697803d5a43884657acd2c4c0103686132bf52789524c627f2a8d3":
         raise ValueError("frozen head partition changed")
-    base = row_study()
+    base = row_study(load_object(path)["contract"] if path.exists() else CONTRACT)
     timing = WARM_TIMING
     cases = {k: base["cases"][k] for k in ("llama", "weighted", "axis")}
     for task in cases.values():
@@ -167,7 +188,7 @@ def cold_cache(root):
         try:
             for key in CACHES:
                 os.environ[key] = str(Path(cache).resolve()/key[:2])
-            yield
+            yield Path(cache)
         finally:
             for key, value in previous.items():
                 if value is None:
@@ -176,14 +197,15 @@ def cold_cache(root):
                     os.environ[key] = value
 
 
-def collect(root, task, mode, uid, target, limits):
+def collect(root, task, mode, uid, target, limits, *, retry_transient):
     work = Workbench(root / "work", wait=True)
     agent = None if mode == "local" else mode
     # A real worker owns each GPU job. Keep its journal until the ZIP is verified.
     with cold_cache(root):
         if not (work.job_dir(uid)/"job.json").exists():
             work.submit_source(uid, "op.py", task["source"], json.dumps(task["settings"]), "op", GOAL,
-                               backend=task["backend"], expected_calls=task["expected_calls"], agent=agent, **limits)
+                               backend=task["backend"], expected_calls=task["expected_calls"], agent=agent,
+                               retry_transient=retry_transient, **limits)
         elif work.status(uid)["status"] == "recoverable":
             work.resume(uid)
         if work.status(uid)["status"] != "finished":
@@ -212,30 +234,35 @@ def verify_rebuild(report, summary, plan):
         raise ValueError("rebuild estimate differs")
 
 
-def records(root, live=False, first=False, local=False, rows=False, dual=False):
+def records(root, live=False, first=False, local=False, rows=False, dual=False, real=False):
     path = root / "suite.json"
     if not (live or local) and not path.is_file():
         raise ValueError("missing frozen study for offline replay")
     contract = load_object(path)["contract"] if path.exists() else CONTRACT
     if contract not in range(16 if rows else 14, CONTRACT+1) or contract != CONTRACT and (live or local):
         raise ValueError("use a new directory for live studies")
-    definition = dual_study(path) if dual else row_study(contract) if rows else study(contract)
+    if real:
+        definition = real_study(load_object(root/"capture.json"), contract)
+    else:
+        definition = dual_study(path) if dual else row_study(contract) if rows else study(contract)
     limits = definition["limits"]
     if live:
         settings = model_settings("planner")
         model = settings["planner_model"]
         if not model or not settings["base_url"]:
             raise ValueError("missing configured planner or endpoint")
-        if not path.exists():
-            root.mkdir(parents=True, exist_ok=True)
-            if any(root.iterdir()):
-                raise ValueError("use an empty study directory")
-            save_result(path, dict(definition, model=model, ids=[uuid4().hex for _ in definition["order"]]))
+    if not path.exists() and (live or real and local):
+        root.mkdir(parents=True, exist_ok=True)
+        if any(p.name != "capture.json" or not real for p in root.iterdir()):
+            raise ValueError("use an empty study directory")
+        save_result(path, dict(definition, model=model if live else None, ids=[uuid4().hex for _ in definition["order"]]))
     frozen = load_object(path)
     ids, expected = frozen.pop("ids"), frozen.pop("model")
     max_calls = sum({"local": 0, "planner": 1, "feedback": 2}[m] for _, _, m in definition["order"])
+    if real:
+        max_calls += sum(m != "local" for _, _, m in definition["order"])
     if (definition != frozen or (live and expected != model) or len(ids) != len(set(ids))
-            or len(ids) != len(definition["order"]) or max_calls > (36 if dual else 30 if rows else 40)):
+            or len(ids) != len(definition["order"]) or max_calls > (36 if dual or real else 30 if rows else 40)):
         raise ValueError("study definition, identities or planner differ")
     ready = False
     environments = {}
@@ -253,13 +280,15 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False):
             if first and mode == "local":
                 continue
             print("collecting", label, repeat, mode, file=sys.stderr, flush=True)
-            collect(root, task, mode, uid, target, limits)
+            collect(root, task, mode, uid, target, limits, retry_transient=real)
         with open_source_evidence(target) as (folder, proof):
             s = load_object(folder / "summary.json")
             plan = load_object(folder / "plan.json")["result"]
             config = policy(task["backend"], task["expected_calls"], limits["compile_budget"],
                             version=frozen["contract"]-5, kernel_search=limits.get("kernel_search", "single"))
             agent = None if mode == "local" else dict(strategy=mode, model=expected)
+            if agent and contract >= 20 and not real:
+                agent["retry_transient"] = False
             decisions = s.get("agent_decisions", [])
             conditions = fingerprint([plan["environment"], plan["input_digests"], plan["runtime"], plan["graph_version"], plan["sm_count"]])
             if (proof["run_id"] != uid or s["contract"] != frozen["contract"] or plan.get("agent") != agent or plan["goal"] != GOAL
@@ -269,7 +298,7 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False):
                     or s["inputs"] != task["settings"] or (folder/"original.py").read_text("utf8") != task["source"]
                     or any(s["limits"][k] != limits[k] for k in ("pair_budget", "max_candidates"))
                     or any(d["audit"]["source"] != "real_api" for d in decisions)
-                    or s["costs"]["models"]["model_calls"] != sum(d["audit"]["attempted"] for d in decisions)):
+                    or s["costs"]["models"]["model_calls"] != sum(d["audit"]["attempted"] + ("retry_reason" in d["audit"]) for d in decisions)):
                 raise ValueError(f"experiment conditions differ for {target.name}")
             rebuild = root / f"rebuild-{target.stem}.json"
             if rebuild.exists():
@@ -302,10 +331,27 @@ def row_deployment(path, folder, plan, summary, live):
     return assessment(load_object(path), spec, plan["input_digests"], contract=plan["contract"])
 
 
+def cache_diagnostics(root, folder, plan, summary, live, prefix=""):
+    cold = root / f"{prefix}cold.json"
+    reuse = root / f"{prefix}reuse.json"
+    with cold_cache(root) if live else nullcontext() as cache:
+        resume = live and cold.exists() and not reuse.exists()
+        for path, expected in ((cold, "empty"), (reuse, "populated")):
+            if resume and path == reuse:
+                # The interrupted process's temporary cache is gone. Prime a fresh
+                # one without overwriting the committed cold measurement.
+                row_deployment(cache/"prime.json", folder, plan, summary, True)
+            diagnostic = row_deployment(path, folder, plan, summary, live)
+            if not diagnostic or diagnostic["observed"].get("caches", {}).get("TRITON_CACHE_DIR") != expected:
+                raise ValueError(f"incorrect cache conditions for {path.name} diagnostic")
+            print("diagnostic only", path.name, diagnostic["estimate"], file=sys.stderr)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--real", action="store_true", help="SmolLM2 normalization, three independent requests")
     suite.add_argument("--dual", action="store_true", help="dependent row reductions with captured logits")
     suite.add_argument("--rows", action="store_true", help="last-axis reduction suite and independent control")
     parser.add_argument("--cache-check", action="store_true", help="require cold/reuse row diagnostics, collect with --live")
@@ -315,7 +361,7 @@ if __name__ == "__main__":
     group.add_argument("--replay", action="store_true", help="offline verification (default)")
     group.add_argument("--live", action="store_true", help="collect missing tasks with real API")
     args = parser.parse_args()
-    rows = list(records(args.root, args.first or args.live, args.first, args.local, args.rows, args.dual))
+    rows = list(records(args.root, args.first or args.live, args.first, args.local, args.rows, args.dual, args.real))
     frozen = load_object(args.root/"suite.json")
     report = dict(planned=len(frozen["order"]), verified=len(rows), groups=results(rows))
     complete = len(rows) == report["planned"] and not (args.first or args.local)
@@ -331,16 +377,12 @@ if __name__ == "__main__":
             report["control"] = verify_direct(load_object(control), plan, summary)
             report["diagnostic"] = row_deployment(args.root/"deployment.json", folder, plan, summary, args.live)
             if args.cache_check or any(args.root.glob("diagnostic-*.json")):
-                with cold_cache(args.root) if args.live else nullcontext():
-                    for label, expected in (("cold", "empty"), ("reuse", "populated")):
-                        file = args.root / f"diagnostic-{label}.json"
-                        diagnostic = row_deployment(file, folder, plan, summary, args.live)
-                        if not diagnostic or diagnostic["observed"]["caches"]["TRITON_CACHE_DIR"] != expected:
-                            raise ValueError(f"incorrect cache conditions for {label} diagnostic")
-                        print("diagnostic only", label, diagnostic["estimate"], file=sys.stderr)
+                cache_diagnostics(args.root, folder, plan, summary, args.live, "diagnostic-")
     path = args.root / "metrics.json"
     if complete and path.exists() and fingerprint(load_object(path)) != fingerprint(report):
         raise ValueError("study metrics differ from verified experiments")
     if args.live and complete and not path.exists():
         save_result(path, report)
+    if args.real and complete:
+        report["best_observed"] = best_observed(report["groups"])
     print(json.dumps(report, indent=2))

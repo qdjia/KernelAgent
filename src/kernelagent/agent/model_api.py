@@ -102,7 +102,7 @@ class ChatBackend:
         request = Request(url, data=json.dumps(body).encode("utf-8"), headers=headers)
         try:
             with build_opener(NoRedirect()).open(request, timeout=settings["timeout"]) as response:
-                data = json.loads(response.read(1024 * 1024 + 1))
+                raw = response.read(1024 * 1024 + 1)
         except HTTPError as error:
             error.close()
             raise ModelFailure(f"http_{error.code}") from None
@@ -111,15 +111,32 @@ class ChatBackend:
             raise ModelFailure(reason) from None
         except TimeoutError:
             raise ModelFailure("timeout") from None
-        except (OSError, ValueError):
-            raise ModelFailure("invalid_api_response") from None
+        except OSError:
+            raise ModelFailure("api_transport_error") from None
+        if not raw.strip():
+            raise ModelFailure("empty_response")
+        if len(raw) > 1024 * 1024:
+            raise ModelFailure("response_too_large")
         try:
-            content = data["choices"][0]["message"]["content"]
+            data = json.loads(raw)
+        except ValueError:
+            raise ModelFailure("response_not_json") from None
+        if isinstance(data, dict) and data.get("error"):
+            raise ModelFailure("api_error_envelope")
+        try:
+            choice = data["choices"][0]
+            message = choice["message"]
+            content = message.get("content")
             usage = data.get("usage") or {}
-            if not isinstance(content, str) or not isinstance(usage, dict):
-                raise ValueError
-        except (KeyError, IndexError, TypeError, ValueError):
-            raise ModelFailure("invalid_api_response") from None
+        except (KeyError, IndexError, TypeError, AttributeError):
+            raise ModelFailure("invalid_chat_envelope") from None
+        if not isinstance(usage, dict):
+            raise ModelFailure("invalid_usage")
+        if choice.get("finish_reason") == "length":
+            raise ModelFailure("output_truncated")
+        if not isinstance(content, str) or not content.strip():
+            raise ModelFailure("tool_call_only" if message.get("tool_calls") else
+                               "reasoning_only" if message.get("reasoning_content") else "empty_content")
         tokens = {name: usage[name] for name in ("prompt_tokens", "completion_tokens", "total_tokens")
                   if type(usage.get(name)) is int and usage[name] >= 0}
         return ModelReply(content, tokens)

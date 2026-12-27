@@ -80,6 +80,10 @@ def suite(audit=False):
 CONTRASTS = (("eager", "inductor"), ("eager", "triton"), ("inductor", "triton"))
 
 
+def contrasts(spec):
+    return CONTRASTS + ((("eager", "native"), ("native", "triton")) if "native" in spec else ())
+
+
 def control_spec(plan, summary):
     case = summary["inputs"]["scenarios"][0]
     trial = next(iter(summary["attempts"]), None)
@@ -93,7 +97,9 @@ def control_spec(plan, summary):
     else:
         study = [TIMING, BUDGET, CONTRASTS, PUBLIC["gate"]]
         config = plan["compiler"]["config"]
-    return dict(version=3 if row else 2, study=fingerprint(study),
+    native = next((item["source_sha256"] for item in summary["selection"]["eligible"]
+                   if item["strategy"].startswith("native_")), None) if row else None
+    return dict(version=3 if row else 2, study=fingerprint(study), **({"native": native} if native else {}),
                 run_id=plan["run_id"], plan=fingerprint(plan), original=plan["source_sha256"],
                 scenario=case, inputs=plan["input_digests"]["visible"], timing=timing,
                 inductor=engine.CONFIG, triton=config,
@@ -125,6 +131,16 @@ def prepare_controls(folder, summary, plan, spec):
     objects = {}
     if sysinfo() != plan["runtime"] or plan["environment"] and engine.environment() != plan["environment"]:
         raise ValueError("direct control environment differs from the frozen workload")
+    if isinstance(spec.get("native"), str):
+        from kernelagent.optimization.catalog import implementation
+        from kernelagent.runtime.trials import check_candidate
+
+        item = next(i for i in summary["selection"]["eligible"] if i["source_sha256"] == spec["native"])
+        code = implementation(original.read_text("utf8"), plan["entry"], item, {})
+        fn = load_entry(code, folder/"native.py", plan["entry"])
+        checks["native"] = check_candidate(base, fn, args, spec["timing"])
+        if checks["native"]["passed"]:
+            functions["native"] = fn
     for name, reason in backend_exclusions(plan, summary, spec).items():
         if reason:
             checks[name] = dict(unavailable=reason)
@@ -159,7 +175,7 @@ def contrast(folder, summary):
     pairs = {}
     with execution_lock(Path.home()/".kernelagent/gpu-benchmark.lock"), torch.no_grad(), TemporaryDirectory() as temp:
         args, functions, objects, checks = prepare_controls(folder, summary, plan, spec)
-        for left, right in CONTRASTS:
+        for left, right in contrasts(spec):
             if left not in functions or right not in functions:
                 continue
             binding = binding_for(spec, checks, left, right)
@@ -183,7 +199,7 @@ def contrast(folder, summary):
                         return fn(*values)
 
                     samples = measure_entry(eager, inputs, settings)
-                    artifact = spec["original"]
+                    artifact = spec["native" if name == "native" else "original"]
                 arms.append(arm_record(binding, len(arms), name, artifact, graphs, count, samples))
                 return samples
 
@@ -221,18 +237,22 @@ def verified_backends(spec, checks, plan, summary):
                 if visible["passed"] and visible["execution"]["binary"] != artifact:
                     raise ValueError("control binary differs from the visible candidate")
             artifacts[name] = artifact
+    if spec.get("native"):
+        verify_check(case, checks["native"], timing)
+        if checks["native"]["passed"]:
+            artifacts["native"] = spec["native"]
     return artifacts
 
 
 def verify_direct(direct, plan, summary):
     spec = control_spec(plan, summary)
     if (not direct or direct.get("spec") != spec or set(direct) != {"spec", "checks", "pairs"}
-            or set(direct["checks"]) != {"inductor", "triton"}):
-        raise ValueError("missing or mismatched three-backend control")
+            or set(direct["checks"]) != {"inductor", "triton"} | ({"native"} & spec.keys())):
+        raise ValueError("missing or mismatched direct control")
     timing = spec["timing"]
     checks = direct["checks"]
     artifacts = verified_backends(spec, checks, plan, summary)
-    expected = {a+"-"+b: (a,b) for a,b in CONTRASTS if a in artifacts and b in artifacts}
+    expected = {a+"-"+b: (a,b) for a,b in contrasts(spec) if a in artifacts and b in artifacts}
     if set(direct["pairs"]) != expected.keys():
         raise ValueError("incomplete or unexpected direct controls")
     results = {}
@@ -241,13 +261,11 @@ def verify_direct(direct, plan, summary):
         pairs = direct["pairs"][label]
         schedule = pair_schedule("visible", timing["rounds"])
         for i, (pair, (key, phase, order)) in enumerate(zip(pairs, schedule, strict=True)):
-            if pair.get("binding") != binding:
-                raise ValueError(f"wrong direct control identity: {label}/{key}")
             verify_pair_record(pair, f"{label}/{key}", phase, order, binding, timing["samples"])
             arms = []
             for j, role in enumerate(order):
                 name = left if role == "baseline" else right
-                arms.append(arm_record(binding, i*2+j, name, artifacts[name], int(name != "eager"),
+                arms.append(arm_record(binding, i*2+j, name, artifacts[name], int(name in ("triton", "inductor")),
                                        engine.calls_per_arm(timing), pair["samples_ms"][j]))
             if fingerprint(pair.get("arms")) != fingerprint(arms):
                 raise ValueError(f"dispatch or samples differ: {label}/{key}")
@@ -300,7 +318,7 @@ def replay(root, tasks):
         tasks = {k:v for k,v in tasks.items() if k not in ("control_version", "contract")}
     elif "contract" not in frozen:
         tasks = {k:v for k,v in tasks.items() if k != "contract"}
-    elif frozen["contract"] in (14, 15, 16, 17):
+    elif frozen["contract"] in range(14, CONTRACT):
         tasks = dict(tasks, contract=frozen["contract"])
     if tasks != frozen:
         raise ValueError("suite definition changed")

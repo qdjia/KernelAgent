@@ -157,6 +157,16 @@ class DecisionTests(unittest.TestCase):
                 self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
                 self.assertEqual(request.get_header("Accept"), "application/json")
                 self.assertIs(json.loads(request.data)["stream"], False)
+                for raw, reason in (
+                    (b"", "empty_response"), (b"<html>", "response_not_json"),
+                    (b'{"choices":[]}', "invalid_chat_envelope"),
+                    (b'{"choices":[{"message":{},"finish_reason":"length"}]}', "output_truncated"),
+                    (b'{"choices":[{"message":{"reasoning_content":"..."}}]}', "reasoning_only"),
+                    (b'{"choices":[{"message":{"tool_calls":[{}]}}]}', "tool_call_only"),
+                ):
+                    with self.subTest(reason=reason), self.assertRaisesRegex(ModelFailure, reason):
+                        response.read.return_value = raw
+                        backend.complete("planner", settings, "Return JSON", {})
 
     def test_chat_completions_transport_with_local_http_fixture(self):
         requests = []

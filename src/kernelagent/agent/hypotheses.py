@@ -27,7 +27,7 @@ def call_reason(options, history, plan):
     """Return the reason for asking, or None to use the deterministic action."""
     if history:
         if not history[-1]["check"]["passed"]:
-            return None
+            return "switch_after_failure" if plan.get("contract", 0) >= 19 else None
         if options[0]["strategy"] == "change_block":
             return "test_grid"
         if "timing" in history[-1]:
@@ -50,6 +50,7 @@ def call_reason(options, history, plan):
 EFFECTS = {
     "triton": ["reduce_launches", "avoid_intermediate_writes"],
     "inductor": ["compiler_fusion", "avoid_intermediate_writes"],
+    "native": ["reuse_library", "avoid_compilation"],
     "local": ["reuse_computation", "reduce_operations"],
     "revision": ["increase_grid_parallelism"],
     "stop": ["insufficient_evidence", "unlikely_to_amortize", "no_remaining_target"],
@@ -68,6 +69,8 @@ def request(source, goal, profile, options, budget, plan, history, decisions):
     for item in options[:8]:
         kind = ("revision" if item["strategy"] == "change_block" else "triton" if item.get("implementation") == "triton"
                 else "inductor" if "implementation" in item else "local")
+        if item["strategy"].startswith("native_"):
+            kind = "native"
         refs = []
         for op in item["top_hotspots"][:3]:
             key = op["id"]
@@ -101,6 +104,9 @@ def request(source, goal, profile, options, budget, plan, history, decisions):
                                                              "median_delta_ms", "threshold_ms", "verdict", "intervals") if k in timing})
     observed = sum(r["kernel_count"] for r in profile["rows"])
     extra = {}
+    if plan.get("contract", 0) >= 19:
+        extra.update(device=plan["runtime"]["device"], native_scope="Full entry including casts and affine operations; no JIT",
+                     baseline="Eager; stop retains prior eligible results or original")
     if "timing" in plan:
         extra["entry_protocol"] = dict(plan["timing"], block_size=plan.get("pilot", {}).get("selected") or plan["timing"]["block_size"])
     if guided:
@@ -112,6 +118,10 @@ def request(source, goal, profile, options, budget, plan, history, decisions):
             verdict = timing.get("verdict") if timing.get("quality") == "stable" else None
             result.update(issues=timing.get("issues", []),
                           latency_assessment={"候选更快": "supported", "候选更慢": "refuted"}.get(verdict, "inconclusive"))
+            if plan.get("contract", 0) >= 20:
+                result["compilation"] = {k: info[k] for k in ("wrapper_ms", "first_ms", "cache_hits") if k in info}
+                if not check["passed"]:
+                    result["constraint"] = "No latency measured. Use inconclusive; discard this implementation."
             if "block" in info:
                 n = previous["elements"]
                 result.update(elements=n, grid=info.get("grid", (n + info["block"] - 1) // info["block"]))
@@ -154,8 +164,10 @@ def decide(directory, stage, closed, plan, settings, journal, backend, payload, 
     config = plan["agent"]
 
     def ask():
-        audit = audit_call(journal, turn, "planner", dict(settings, request_sha256=digest),
-                           prompt, payload, lambda output: validate(output, payload), backend=backend)
+        retry = plan.get("contract", 0) >= 19 and config.get("retry_transient", True)
+        request_settings = dict(settings, request_sha256=digest, retry_transient=retry)
+        audit = audit_call(journal, turn, "planner", request_settings, prompt, payload,
+                           lambda output: validate(output, payload), backend=backend)
         return {"audit": audit}
 
     record, _ = stage(directory / f"check-agent-{turn}.json", fingerprint([plan["run_id"], turn, digest]),

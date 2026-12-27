@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from benchmarks import agent_metrics, device_control, evaluate_triton as study, row_protocol
 from kernelagent.agent import hypotheses
-from kernelagent.agent.decision import CallJournal
-from kernelagent.agent.model_api import ModelReply, model_settings
+from kernelagent.agent.decision import CallJournal, call_metrics
+from kernelagent.agent.model_api import ModelFailure, ModelReply, model_settings
 from kernelagent.agent.search import next_turn, search_budget
 from kernelagent.agent.feedback import schedule_revision
 from kernelagent.benchmarking.costs import research_break_even
@@ -44,6 +44,26 @@ class PlanningTests(unittest.TestCase):
         return hypotheses.decide(self.root, lambda path, key, fn, closed: (fn(), False), False,
                                  self.plan, self.settings, CallJournal(self.root/"journal", "test"),
                                  None, payload, turn)
+
+    def test_retry_and_actual_feedback_switch_are_committed(self):
+        self.plan.update(contract=20, sm_count=24, runtime={"device": "GPU"}, limits={"max_candidates": 2})
+        native = dict(self.options[0], id="native-softmax", strategy="native_softmax")
+        self.options.append(native)
+        follow = dict(action=native["id"], hypothesis="reuse_library", assessment="inconclusive",
+                      fact_ids=["result", "visible/op-1"])
+        fact = dict(candidate_id="a", outcome="correctness_failed",
+                    check=dict(passed=False, kind="numeric", reason="private-error"))
+        first = dict(self.answer, action="a", hypothesis="reduce_operations")
+        with patch("kernelagent.agent.decision.sleep"), patch("kernelagent.agent.decision.bounded_complete",
+                side_effect=[ModelFailure("http_502"), ModelReply(json.dumps(first), {}),
+                             ModelReply(json.dumps(follow), {})]) as api:
+            initial = self.decide()
+            self.assertEqual(initial["audit"]["retry_reason"], "http_502")
+            step = self.decide(2, [fact], [initial])
+            self.assertEqual(step["selected"], native["id"])
+            self.assertEqual(self.decide(2, [fact], [initial]), step)
+            self.assertEqual(call_metrics([initial["audit"], step["audit"]])["model_calls"], api.call_count)
+            self.assertEqual(api.call_count, 3)
 
     def test_committed_and_unconfirmed_requests(self):
         followup = self.answer | dict(assessment="inconclusive", fact_ids=["result"])
@@ -403,6 +423,9 @@ class LoweringTests(unittest.TestCase):
                 self.assertEqual(bool(stop), not expected)
         trial.update(outcome="measurement_unstable", correctness=dict(visible=dict(passed=True)))
         self.assertEqual(next_turn(catalog, [trial], limits, False)[3], "measurement_unstable")
+        options.append(dict(id="native-softmax"))
+        self.assertEqual(next_turn(catalog, [trial], limits, False)[0], options[1:])
+        self.assertEqual(next_turn(catalog, [trial], dict(limits, max_candidates=1), False)[3], "candidate_limit")
 
 
 class DirectEvidenceTests(unittest.TestCase):

@@ -172,7 +172,8 @@ def next_turn(catalog, attempts, limits, proposals, reserved=0):
                      or not exhausted and r["id"].split("-", 1)[0] not in blocked]
     last = attempts[-1]["outcome"] if attempts else ""
     pure_model = proposals and not catalog.get("mixed")
-    if last.startswith("measurement_"):
+    alternative = any(r["id"].startswith("native-") for r in catalog["eligible"])
+    if last.startswith("measurement_") and not (alternative and remaining and last == "measurement_unstable"):
         stop = last
     elif not catalog["eligible"]:
         stop = "no_eligible_candidate"
@@ -383,6 +384,11 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
                                          backend, payload, number)
                 if guided:
                     step["trigger"] = trigger
+                if "retry_reason" in step["audit"] and (
+                        plan["contract"] < 19 or not agent.get("retry_transient", True)
+                        or step["audit"]["retry_reason"] not in ("timeout", "http_502")
+                        or not step["audit"]["attempted"] or any("retry_reason" in d["audit"] for d in decisions)):
+                    raise ValueError("invalid or duplicate retry")
                 decisions.append(step)
                 if step["selected"] == "stop":
                     stop = "agent_stop"

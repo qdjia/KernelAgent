@@ -11,7 +11,7 @@ from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.benchmarking.quality import intervals
 from kernelagent.evidence.verify import open_source_evidence
 from kernelagent.runtime.inputs import alternatives, validation_case
-from kernelagent.runtime.trials import check_candidate, measure_pairs, pair_schedule, paired_statistics, verify_check, verify_pair_record
+from kernelagent.runtime.trials import check_candidate, measure_pairs, pair_schedule, paired_statistics, verify_pair_record
 
 MODES = ("entry", "graph", "graph_copy")
 
@@ -36,7 +36,7 @@ def collect(folder, summary, plan, spec):
     with execution_lock(Path.home()/".kernelagent/gpu-benchmark.lock"), torch.no_grad(), TemporaryDirectory() as tmp:
         args, functions, _, checks = prepare_controls(folder, summary, plan, spec)
         base = functions["eager"]
-        if spec["native"]:
+        if spec["native"] is True:  # Legacy single-input Softmax control.
             def native(x):
                 return torch.softmax(x, dim=-1)
 
@@ -75,10 +75,6 @@ def verify(record, spec, plan, summary):
     if record["spec"] != spec or set(checks) != ({"inductor", "triton", "native"} if spec["native"] else {"inductor", "triton"}):
         raise ValueError("control source or backends differ")
     names = set(verified_backends(spec, checks, plan, summary))
-    if spec["native"]:
-        verify_check(spec["scenario"], checks["native"], spec["timing"])
-        if checks["native"]["passed"]:
-            names.add("native")
     graphs = setup["graphs"]
     if set(graphs) != names:
         raise ValueError("capture checks missing")
@@ -111,15 +107,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("file", type=Path)
-    parser.add_argument("--native", action="store_true", help="include torch.softmax on an equivalent single-input entry")
+    parser.add_argument("--native", action="store_true", help="include the verified native candidate or a legacy single-input Softmax control")
     parser.add_argument("--collect", action="store_true", help="execute trusted pure entries")
     args = parser.parse_args()
     with open_source_evidence(args.archive) as (folder, _):
         plan = load_object(folder/"plan.json")["result"]
         summary = load_object(folder/"summary.json")
-        spec = dict(control_spec(plan, summary), native=args.native)
-        if not spec["symbol"] or args.native and len(spec["scenario"]["args"]) != 1:
-            parser.error("requires a verified fused entry and, for native Softmax, exactly one input")
+        spec = control_spec(plan, summary)
+        spec["native"] = args.native and spec.get("native", True)
+        if not spec["symbol"] or spec["native"] is True and (plan["contract"] >= 19 or len(spec["scenario"]["args"]) != 1):
+            parser.error("requires a verified fused entry and, for --native, a matching library implementation")
         if args.collect:
             if args.file.exists():
                 parser.error("use a new control file")

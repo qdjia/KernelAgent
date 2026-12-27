@@ -137,13 +137,12 @@ uv run --no-sync python benchmarks/evaluate_generation.py results/generation --r
 
 ### 可选的 Inductor 执行方案
 
-默认 `--backend eager` 不探测编译器。Windows x64、Python 3.12 和 PyTorch 2.11.0+cu128 可选装第三方 [triton-windows 3.6.0.post26](https://pypi.org/project/triton-windows/3.6.0.post26/)。下面在新 PowerShell 会话中把编译依赖和缓存放在独立短路径，沿用已安装的 Eager 环境。也可以在新的 uv 环境同步上述依赖时加 `--extra compiler`。本机 MinGW 长路径编译失败时可显式选择包内 TinyCC。
+默认 `--backend eager` 不探测编译器。Windows x64、Python 3.12 和 PyTorch 2.11.0+cu128 可选装第三方 [triton-windows 3.6.0.post26](https://pypi.org/project/triton-windows/3.6.0.post26/)。在新 PowerShell 会话中使用项目虚拟环境，初始化时也可给上面的 `uv sync` 加 `--extra compiler`。编译器和缓存无需从 `results` 引入。Windows 如果出现 WinError 623（系统 DLL 重定位冲突），请保留失败状态，用新进程和空缓存单独复查。
 
 ```powershell
-$dir = Join-Path $env:TEMP 'ka-compiler'
-uv pip install --target "$dir/lib" --index-url https://pypi.org/simple --only-binary :all: triton-windows==3.6.0.post26
-$env:PYTHONPATH = "$dir/lib"
-$env:CC = "$dir/lib/triton/runtime/tcc/tcc.exe"
+$dir = Join-Path $env:TEMP ("ka-" + [guid]::NewGuid().ToString("N"))
+uv pip install --index-url https://pypi.org/simple --only-binary :all: triton-windows==3.6.0.post26
+$env:CC = (Resolve-Path .venv/Lib/site-packages/triton/runtime/tcc/tcc.exe).Path
 $env:TORCHINDUCTOR_CACHE_DIR = "$dir/ic"
 $env:TRITON_CACHE_DIR = "$dir/tc"
 $env:TORCHINDUCTOR_COMPILE_THREADS = '1'
@@ -237,6 +236,32 @@ uv run --no-sync kernelagent optimize verify "results/$id.zip"
 
 融合生成器使用完整的 Visible Graph V2 和实测 GPU 活动。对单一入口、同形状连续 CUDA FP16/FP32 张量、单一新张量返回值，按依赖顺序生成加减乘除、取负、绝对值、ReLU、sigmoid、SiLU、exp 和显式精度转换的组合。用 FP32 算术，每个半精度节点结果舍入回 FP16，禁止乘加收缩。初始每块 256 个元素，尾块掩码，按调用时形状分配输出。纯逐元素程序要求等形。动态分支、随机或原地操作、非连续输入和矩阵运算不在生成范围内。
 
+### 真实模型上的路线选择
+
+`--backend auto` 使用同一张 Visible 行归约图匹配稳定 Softmax 和 RMSNorm 的 FP32 计算核心。保留前后缩放、偏置、舍入和权重乘法，整段参与计时。匹配要求连续矩阵、末轴保维归约和相同的数据依赖。未证明等价的表达式不增加 Native 路线。编译失败、数值失败或不稳定时可在剩余预算内比较其他合法路线。不稳定数据不能支持推荐。
+
+三条自然语言请求分别作为 Visible、Selection、Final，捕获 SmolLM2-135M-Instruct 第 6 层（从零开始）的 Prefill 和首个缓存 Decode。使用 Transformers 4.57.6、SDPA、FP32 和 FP16。采集时需要本地固定权重，验证已冻结证据无需权重。每任务最多两候选、两编译、36 对测量，预期每场景调用十万次。以下命令在项目根目录运行，使用上面的编译环境。
+
+```powershell
+$assets = 'results/model-assets/smol'
+$r = 'results/new-real'
+uv run --no-sync python -m benchmarks.real_workload $r --capture $assets
+# 以下两行授权使用 .env 模型。首个任务计入全组。只做本地组时改用 --real --local，并使用单独目录。
+uv run --no-sync --env-file .env python -m benchmarks.evaluate_agent $r --real --first
+uv run --no-sync --env-file .env python -m benchmarks.evaluate_agent $r --real --live
+# 搜索后单独运行 Visible 四路线、调用位置、整模型阶段和新进程冷暖缓存诊断
+uv run --no-sync python -m benchmarks.real_workload $r --assets $assets
+# 以下两行只复算全组和诊断，不调用 API
+uv run --no-sync python -m benchmarks.evaluate_agent $r --real --replay
+uv run --no-sync python -m benchmarks.real_workload $r
+```
+
+`suite.json` 绑定采集摘要、模型和轮换顺序。各 ZIP 保留提案、执行及最终裁决。比较同一候选空间中已通过全部门槛的部署结果，未替换按 1× 计算。若只有原实现，首选补丁命中率不适用。单独对照输出依次为负载、路线、基线与候选中位延迟、A/A 门槛（均为 µs）、逐对加速比中位数、质量及判定。
+
+诊断只在 FP32 Visible 输入上临时替换第 6 层的 `input_layernorm`，计入运行时检查与视图转换。分别测量无缓存的单层 Prefill、完整模型 Prefill 和单步 Decode，后者每次在计时外重建 KV cache。检查 logits、三个 greedy token 和还原后的原路径。阶段延迟不代表整段生成吞吐，诊断不改变正式推荐。捕获文件包含真实激活和层权重，请留在本地。
+
+`--real` 的 Planner、Feedback 每任务分别至多 1、2 个决策，遇到 502 或超时时每任务共用一次额外重试，最多 20 次网络尝试。历史固定套件保留原调用上限。重试写入调用日志，恢复时复用已封存响应。契约 19 保留首次实测的源码与提示，契约 20 从原输入读取 RMSNorm 宽度，避免重复转换，并补充 Visible 编译反馈。
+
 ### 从同一张图生成行归约
 
 从契约 16 起支持连续 CUDA FP16/FP32 矩阵上的单个末轴 `sum` 或 `mean`，要求 `keepdim=True`。输入可包含多个 `[B,N]`、行值 `[B,1]`、特征 `[N]` 或 `[1,N]` 和源码中的标量常量。输出为新分配的 `[B,N]` 或 `[B,1]`。根据 ATen 依赖传播广播方向，可组合平方、rsqrt、sqrt、reciprocal 和上述逐元素运算。每行一个 program，固定 4 warps，BLOCK 为覆盖实际列数的最小 2 次幂，宽度 1–4096。归约前重新屏蔽无效列，FP32 累加，mean 除以实际列数。契约 17 的生成器按 `dtype=` 先转换每个有效元素，再以 FP32 累加，按结果类型舍入。逐元素 FP16 节点也分别舍入。归约顺序变化可能在半精度边界放大误差，仍须通过原数值门槛。契约 16 的旧证据按原算法复算，不应据此采用旧版显式半精度归约。
@@ -291,7 +316,7 @@ uv run --no-sync python -m benchmarks.evaluate_triton results/triton-audit --aud
 
 ### 按 Visible 证据修订一次 Triton 配置
 
-沿用上面的编译环境和 `boost.py`。普通任务默认本地执行。CLI 与工作台新建的 triton 和 auto 任务统一使用契约 17，省略 `--kernel-search` 等同于 `single`。以下 BLOCK 修订仅适用于逐元素程序，行归约始终按宽度调度。仅 triton 支持另选计时预校准。旧任务按原计划恢复和复算。新任务记录当前进程复用的准备、调用和验证阶段，即使总搜索时间未知，仍核对当前进程新增的串行开销。
+沿用上面的编译环境和 `boost.py`。普通任务默认本地执行。CLI 与工作台新建的 triton 和 auto 任务统一使用契约 20，省略 `--kernel-search` 等同于 `single`。以下 BLOCK 修订仅适用于逐元素程序，行归约始终按宽度调度。仅 triton 支持另选计时预校准。旧任务按原计划恢复和复算。新任务记录当前进程复用的准备、调用和验证阶段，即使总搜索时间未知，仍核对当前进程新增的串行开销。
 
 ```powershell
 $job = uv run --no-sync kernelagent optimize start "$env:TEMP/boost.py" --backend triton --kernel-search feedback --expected-calls 100000 | ConvertFrom-Json

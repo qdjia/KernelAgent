@@ -11,10 +11,11 @@ from kernelagent.analysis.graph import valid_time
 from kernelagent.benchmarking.costs import assessment, cache_state, economics, research_break_even
 from kernelagent.benchmarking.pair import fingerprint
 from kernelagent.optimization import fusion, reduction
+from kernelagent.optimization.native import native_candidate
 from kernelagent.runtime.inputs import MAX_WITNESSES, witness_indices
 from kernelagent.runtime.triton import Direct, launch_block, row_anchor, symbol
 
-POLICY_VERSION = 13
+POLICY_VERSION = 15
 CONFIG = dict(backend="inductor", mode="default", fullgraph=True, dynamic=False)
 
 
@@ -386,21 +387,29 @@ def expand(catalog, plan, visible, source=None):
         reason = "single invocation or no observed multi-kernel chain"
     independent = config["version"] >= 6
     fusion_reason = capability.get("triton", capability).get("kind") if independent else reason
-    if not reason or not fusion_reason:
+    library = config["version"] >= 14 and not forced and bool(hot) and kernels >= 2
+    if library or not reason or not fusion_reason:
         original = dict(id="original", source_sha256=plan["source_sha256"], origin="original",
                         lines=[min(r["line"] or 1 for r in hot), max(r["line"] or 1 for r in hot)],
                         opportunities=[r["id"] for scene in catalog["analysis"].values() for r in scene["opportunities"]][:3],
                         top_hotspots=[{k:r[k] for k in ("id","line","operator","cuda_us")} for r in hot[:3]],
                         evidence=[r["id"] for r in hot], cuda_us_by_case={
                             p["name"]: sum(r["cuda_us"] or 0 for r in p["rows"]) for p in visible})
-        if config["version"] >= 5 and not fusion_reason and (direct or not forced):
+        if config["version"] >= 5 and (library or not fusion_reason and (direct or not forced)):
             if kernels < 2 or not all(scene["complete"] for scene in catalog["analysis"].values()):
                 fusion_reason = "requires a complete multi-kernel graph"
             else:
                 try:
-                    compiled.append(fusion.fusion_candidate(source, plan, visible, original))
+                    candidate = fusion.fusion_candidate(source, plan, visible, original)
                 except ValueError as exc:
-                    fusion_reason = str(exc)
+                    fusion_reason = fusion_reason or str(exc)
+                else:
+                    if not fusion_reason:
+                        compiled.append(candidate)
+                    if library:
+                        native = native_candidate(source, candidate["program"], original, legacy=config["version"] == 14)
+                        if native and not any(r.get("ast_sha256") == native["ast_sha256"] for r in eager):
+                            eager = [native, *eager]
         for item in ([] if direct or reason else [original, *eager]):
             if item["origin"] == "model_generation":
                 continue
@@ -427,6 +436,8 @@ def expand(catalog, plan, visible, source=None):
             stages = compiled[0]["program"].get("reductions", ())
             catalog["reason"] = ("fuse two dependent last-axis reductions per row" if len(stages) == 2
                                  else "fuse one last-axis reduction per row")
+    if catalog["selected"] and catalog["selected"].startswith("native-"):
+        catalog["reason"] = "reuse the verified last-axis expression without compiler preparation"
     if compiled and plan.get("proposal"):
         catalog["mixed"] = True
     return catalog

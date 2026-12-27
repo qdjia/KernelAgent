@@ -342,6 +342,35 @@ class FusionTests(unittest.TestCase):
                         checked_call(compile_fn(code, key), (torch.full_like(args[0], value), *args[1:]))
 
     @isolated_profile
+    def test_native_row_semantics(self):
+        from kernelagent.optimization.native import native_candidate
+        from kernelagent.runtime.inputs import profile_entry
+
+        with tempfile.TemporaryDirectory() as tmp, torch.no_grad():
+            path = Path(tmp)/"mix.py"
+            for dtype in (torch.float32, torch.float16):
+                args = (torch.randn(11, 513, dtype=dtype, device="cuda"), torch.rand(513, dtype=dtype, device="cuda"))
+                for body, expected in [
+                    ("n = (t - t.amax(-1, True)).exp()\n    return (n / n.sum(-1, True)).half() * w", "softmax"),
+                    ("return (t * (t.square().mean(-1, True)+1e-5).rsqrt()).half() * w", "rms_norm"),
+                    ("return t * (t.mean(-1, True)+1e-5).rsqrt()", None),
+                    ("n = (t - t.amax(-1, True)).exp()\n    return t / n.sum(-1, True)", None),
+                ]:
+                    with self.subTest(dtype=dtype, body=body):
+                        source = "def mix(x,w):\n    t = x.float() * 0.25 + w\n    " + body
+                        path.write_text(source)
+                        base = load_entry(source, path, "mix")
+                        graph = profile_entry(base, path, args, graph=True)["graph"]
+                        program = lower(source, "mix", graph, config=reduction.CONFIG)
+                        item = native_candidate(source, program, {})
+                        if expected is None:
+                            self.assertIsNone(item)
+                            continue
+                        self.assertEqual(item["strategy"], "native_" + expected)
+                        fn = load_entry(item["edits"][0][2], path, "mix")
+                        self.assertTrue(trials.check_candidate(base, fn, args, dict(rtol=.001, atol=.0001))["passed"])
+
+    @isolated_profile
     def test_dependent_row_reductions(self):
         from kernelagent.runtime.inputs import OutputMismatch, checked_call, profile_entry
 

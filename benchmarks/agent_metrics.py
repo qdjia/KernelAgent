@@ -66,6 +66,10 @@ def action_record(s, decision, count, failures):
     count.update(returned=int(a["returned"]), validated=int(valid), adopted=int(adopted), changed=int(changed),
                  executed=int(executed), feedback_trials=int(executed and i == 1), revisions=int(revision),
                  changed_trials=int(changed and executed), stops=int(adopted and stop))
+    if "retry_reason" in a:
+        count["retries"] += 1
+        count["unknown_total_tokens"] += 1
+        failures[a["retry_reason"]] += 1
     if not valid:
         failures[a["reason"]] += 1
     if a["attempted"] and "total_tokens" not in a["usage"]:
@@ -100,6 +104,22 @@ def contrast(s, control, actions):
                 pair_wall_saved_ms=a["gpu_wall_ms"] - b["gpu_wall_ms"],
                 local_ratio=ratio(control), local_selected=control["selected"],
                 missed_local_winner=bool(control["selected"] and control["selected"] not in path))
+
+
+def best_observed(groups):
+    """Only published winners from identical search spaces compete with retaining Eager."""
+    reference = {}
+    for key in groups["local"]["cases"]:
+        cases = [arm["cases"][key] for arm in groups.values()]
+        if not all(c["same_space"] for c in cases):
+            raise ValueError("agent arms have different eligible deployments")
+        winner = max(cases, key=lambda c: c["deployed_ratio"])
+        candidate = winner["selected"]
+        reference[key] = dict(candidate=candidate or "original", ratio=winner["deployed_ratio"],
+                              first_hit={name: bool(case["trials"] and case["trials"][0]["id"] == candidate)
+                                         if candidate else None
+                                         for name, case in zip(groups, cases)})
+    return reference
 
 
 def results(rows):

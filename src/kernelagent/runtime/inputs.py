@@ -14,9 +14,9 @@ from kernelagent.benchmarking.pair import fingerprint
 DTYPES = {"float16", "bfloat16", "float32", "bool", "int64"}
 
 
-def packed_matrix(spec):
-    return tensor_payload(dict(shape=spec["shape"], stride=[spec["shape"][1], 1],
-                               dtype=spec["dtype"], data=spec["data"]))
+def packed_tensor(spec):
+    return tensor_payload(dict(shape=spec["shape"], stride=[*spec["shape"][1:], 1],
+                               dtype=spec["dtype"], data=spec["data"]), ranks=(1, 2))
 
 
 def validate_inputs(raw, source, entry):
@@ -71,9 +71,9 @@ def validate_inputs(raw, source, entry):
             if spec.get("layout", "contiguous") not in ("contiguous", "strided"):
                 raise ValueError("invalid input layout")
             if "data" in spec:
-                if len(spec) != 4 or len(shape) != 2 or dtype not in ("float16", "float32") or "final" not in raw:
-                    raise ValueError("expected a contiguous replay matrix with independent inputs")
-                packed_matrix(spec)
+                if len(spec) != 4 or len(shape) not in (1, 2) or dtype not in ("float16", "float32") or "final" not in raw:
+                    raise ValueError("expected a contiguous replay vector or matrix with independent inputs")
+                packed_tensor(spec)
             dist = spec.get("distribution", "normal")
             if dtype == "int64":
                 if dist != "index" or type(spec.get("high")) is not int or not 0 < spec["high"] < 2**63:
@@ -121,7 +121,7 @@ def inputs_for(case, device="cuda"):
         shape, dtype = spec["shape"], spec["dtype"]
         dist = spec.get("distribution")
         if "data" in spec:
-            cpu = torch.frombuffer(bytearray(packed_matrix(spec)), dtype=getattr(torch, dtype)).reshape(shape)
+            cpu = torch.frombuffer(bytearray(packed_tensor(spec)), dtype=getattr(torch, dtype)).reshape(shape)
         elif dtype == "int64":
             cpu = torch.randint(spec["high"], shape, generator=generator)
         else:
@@ -214,8 +214,8 @@ def witness_plan(settings, digests, *, sealed=None):
                 raise ValueError("input changed before witness planning")
         else:
             for spec, digest in zip(case["args"], digests[name], strict=True):
-                if "data" in spec and hashlib.sha256(packed_matrix(spec)).hexdigest() != digest:
-                    raise ValueError("replayed matrix digest differs")
+                if "data" in spec and hashlib.sha256(packed_tensor(spec)).hexdigest() != digest:
+                    raise ValueError("replayed tensor digest differs")
             indexed = {r["index"]: r for r in sealed[name]}
         for index in witness_indices(case)[:MAX_WITNESSES]:
             if sealed is None:
