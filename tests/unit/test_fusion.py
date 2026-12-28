@@ -56,6 +56,32 @@ class DecisionTests(unittest.TestCase):
                 self.assertNotIn(private, payload)
         self.assertNotIn("c", legal(cuts, history+[dict(action=change)], True))
 
+    def test_revision_requires_same_region_and_measured_parent(self):
+        from kernelagent.agent.regions import attribution, decode, legal, options
+
+        cuts = {k: dict(id=k, program={}, routes=["triton"], weighted=None) for k in ("a", "b")}
+        first = dict(id="a", route="triton")
+        prior = dict(action=first, candidate="base", local=dict(outcome="regression"))
+        menu = options(legal(cuts, [prior], True), cuts, [prior])
+        self.assertNotIn(first, menu)
+        self.assertEqual(len(menu), len({fingerprint(a) for a in menu}))
+        reply = dict(option=1, parent="base", outcome="regression", hypothesis="lower occupancy cost", risk="tails")
+        revised = decode(reply, menu, [prior])
+        self.assertEqual(revised["route"], "launch")
+        for invalid in (dict(reply, parent="other"), dict(reply, outcome="passed"),
+                        dict(reply, option=len(menu)), dict(reply, option=True)):
+            with self.assertRaises(ValueError):
+                decode(invalid, menu, [prior])
+        result = dict(regions=list(cuts.values()), public=[prior, dict(candidate="new", action=revised)],
+                      calls=[dict(turn=1, reason="invalid_output"), dict(turn=2, output=reply),
+                             dict(turn=3, output=dict(option=0))])
+        rows = attribution(result)
+        self.assertEqual([r["source"] for r in rows], ["fallback", "generated", "stop"])
+        self.assertEqual(rows[1]["relation"], "revision")
+        self.assertFalse(rows[0]["changed"])
+        self.assertTrue(rows[1]["changed"])
+        self.assertIsNone(rows[2]["executed"])
+
     def test_forecast_uses_completed_public_steps(self):
         plan = dict(contract=22, limits=dict(max_candidates=2, pairs_per_candidate=18),
                     compiler=dict(expected_calls=1000), agent={})
@@ -583,6 +609,10 @@ class DirectEvidenceTests(unittest.TestCase):
             verify_pair_record(value, "pair", "ab", pair["order"], binding, 2)
 
         verify(pair)
+        with self.assertRaisesRegex(ValueError, "interval block"):
+            verify_pair_record(pair, "pair", "ab", pair["order"], binding, 2, block=8)
+        control = dict(binding, interval={})
+        verify_pair_record(dict(pair, binding=control), "pair", "ab", pair["order"], control, 2, block=4)
         summary = device_control.intervals([pair], "candidate")
         self.assertAlmostEqual(summary["correlation"], 1.)
         self.assertEqual(summary["cuda_ms"]["p90"], .003)

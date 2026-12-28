@@ -113,7 +113,10 @@ class CallJournal:
                     record["returned"] = True
                 else:
                     record["raw_reply"] = reply.content[:12000]
-                record.update(status="validated", output=validate(json.loads(reply.content)))
+                value = json.loads(reply.content)
+                if "options" in payload and isinstance(value, dict) and type(value.get("option")) is int:
+                    record["option"] = value["option"]
+                record.update(status="validated", output=validate(value))
             except ModelFailure as error:
                 record.update(status="fallback", reason=error.reason, attempted=error.attempted or "retry_reason" in record)
             except json.JSONDecodeError:

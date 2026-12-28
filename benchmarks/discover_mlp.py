@@ -5,7 +5,7 @@ from multiprocessing import get_context
 from pathlib import Path
 
 from benchmarks.real_workload import PROMPTS, generate
-from kernelagent.benchmarking.costs import estimate
+from kernelagent.runtime.program import entry_costs
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.runtime.trials import cached, read_checkpoint
 from kernelagent.capture.attention_capture import MODEL, REVISION, load_smol
@@ -133,13 +133,7 @@ def study(args):
                 results[mode].append(r)
                 if r["recommended"]:
                     winner = next(t for t in r["trials"] if t["id"] == r["selected"])
-                    deployment = r["deployment"]
-                    for scene, step in winner["entry"].items():
-                        stats = step["stats"]
-                        b, c = stats["baseline_ms"], stats["candidate_ms"]
-                        first_b, first_c = deployment["first_ms"][scene]
-                        cost = estimate(b, c, plan["expected_calls"], eager_first=min(b, first_b),
-                                        compiled_first=first_c, wrapper=deployment["setup_ms"])
+                    for scene, cost in entry_costs(winner, r["deployment"], plan["expected_calls"]).items():
                         print(task, phase, mode, scene, "break_even_calls", cost["break_even_calls"],
                               "deployment_ratio", round(cost["baseline_total_ms"]/cost["candidate_total_ms"], 4))
                 print(task, phase, mode, len(r["regions"]), r["reason"], r["used_pairs"], r["costs"]["model_calls"],
@@ -180,6 +174,62 @@ def confirm(root, assets):
                     print(task, phase, mode, result["checks"])
 
 
+def stability(root, assets):
+    """Blocked crossover on the same real Decode activation, including an identity control."""
+    import time
+    from kernelagent.agent.search import baseline_drift, score
+    from kernelagent.runtime.program import entry, metadata
+    from kernelagent.runtime.trials import measure_pairs, freeze_text
+
+    if assets:
+        source, rows, _ = capture(assets, False, True)
+        args = rows["decode"][0]
+        freeze_text(root/"original.py", source)
+        baseline = entry(root/"original.py", dict(entry="apply", module=False))
+        import torch
+        functions = dict(native=lambda x,w: torch.nn.functional.rms_norm(x, (x.shape[-1],), eps=1e-5)*w,
+                         weighted=lambda x,w: torch.nn.functional.rms_norm(x, (x.shape[-1],), w, 1e-5),
+                         identity=baseline)
+        for fn in functions.values():
+            torch.testing.assert_close(fn(*args), baseline(*args), rtol=.001, atol=.0001)
+    else:
+        args = ()
+    spec = dict(delay_s=1, extra=[0,1024], timing=TIMING, routes=["native","weighted","identity"], repeats=3)
+    path = root/"control.json"
+    if assets:
+        cached(path, fingerprint(spec), lambda: metadata(args))
+    binding = fingerprint([spec, read_checkpoint(path, fingerprint(spec))])
+    for i in range(spec["repeats"]):
+        order = spec["routes"][i:] + spec["routes"][:i]
+        for extra in spec["extra"][::(-1)**i]:
+            trials, ratios = [], {}
+            for name in order:
+                key = f"{i}-{extra}-{name}"
+                folder = root/key
+                def measure():
+                    start = time.perf_counter()
+                    time.sleep(spec["delay_s"])
+                    for _ in range(extra):
+                        baseline(*args)
+                    torch.cuda.synchronize()
+                    return (time.perf_counter()-start)*1000
+                wait = folder/"wait.json"
+                token = fingerprint([binding, key])
+                if assets:
+                    cached(wait, token, measure)
+                delay = read_checkpoint(wait, token)
+                row = measure_pairs(folder, "visible", dict(baseline=baseline,candidate=functions[name]) if assets else {},
+                                    args, TIMING, token, lambda *_: None, binding=dict(candidate_id=key, interval={}),
+                                    quality=True, replay=not assets)
+                trials.append(dict(measurements={"visible":row}))
+                value, reason = score({"visible":{"passed":True}}, trials[-1]["measurements"])
+                if value:
+                    ratios[name] = value
+                print(key, round(row["threshold_ms"]*1000,2), round(row["speedup"],2), reason,
+                      round(sum(p["gpu_wall_ms"] for p in row["pairs"])), round(delay))
+            print(i, extra, "drift", baseline_drift(trials), "rank", sorted(ratios,key=ratios.get,reverse=True))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -188,7 +238,16 @@ if __name__ == "__main__":
     parser.add_argument("--study", action="store_true", help="compare the three region policies")
     parser.add_argument("--live", action="store_true", help="authorize model decisions in the study")
     parser.add_argument("--rebuild", action="store_true", help="recheck the published study entries on fresh captures")
+    parser.add_argument("--stability", action="store_true")
     args = parser.parse_args()
+    if args.stability:
+        if args.assets:
+            import torch
+            with torch.no_grad(), execution_lock(Path.home()/".kernelagent/gpu-benchmark.lock"):
+                stability(args.root, args.assets)
+        else:
+            stability(args.root, None)
+        raise SystemExit
     if args.rebuild:
         if not args.assets or args.live or args.study:
             parser.error("--rebuild requires --assets only")

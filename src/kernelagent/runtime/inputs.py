@@ -201,14 +201,16 @@ def replacement(x, case, index, variant):
     return value, hashlib.sha256(tensor_bytes(value)).hexdigest() if x.device.type == "cpu" else None
 
 
-def witness_plan(settings, digests, *, sealed=None):
+def witness_plan(settings, digests, *, sealed=None, materialized=None):
     """Reserve whole samples, never individual shared weights, scalars or indices."""
     reserved = {tuple(values) for values in digests.values()}
     plan = {}
     for case in [*settings["scenarios"], settings["final"]]:
         name = case["name"]
         rows = plan[name] = []
-        if sealed is None:
+        if materialized is not None:
+            args = materialized[name]
+        elif sealed is None:
             args, actual = inputs_for(case, "cpu")
             if actual != digests[name]:
                 raise ValueError("input changed before witness planning")

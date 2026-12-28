@@ -2,11 +2,36 @@
 
 在 Windows 上分析 PyTorch 推理源码，用真实 GPU 测量决定是否采用补丁。提供一个可信的 Python 文件，输出热点、候选 diff、正确性结果、逐轮延迟和可离线核验的证据包。
 
-- **优化源码** 默认结合图引导本地生成与已有规则。模型提案需要单独授权。可使用确定性合成输入，或回放 SmolLM2 推理时捕获的张量。
-- **新建实验** 支持 Softmax 与 Attention 计划。Agent 可在预算内补测，运行记录显示选择依据、工具调用、审查与回退。
-- **结果与证据** 可查看每个场景的配对、噪声门槛与建议，下载证据包和已推荐的补丁。
+## 一个真实入口
 
-![工作台中的 Prefill 与 Decode 结果](portfolio/workbench.png)
+SmolLM2 第 6 层注意力后的残差分支包含三个 Linear、归一化和门控。将参数显式化后，`optimize discover` 从真实 GPU 图中识别出两处可尝试的区域，保留三个矩阵库调用。归一化补丁的计算变化如下，完整的原件、候选和 diff 见 [公开实验包](portfolio/open-ops.zip)。
+
+```diff
+- variance = x.pow(2).mean(-1, keepdim=True)
+- hidden = weight * (x * torch.rsqrt(variance + 1e-5))
++ hidden = weight * torch.nn.functional.rms_norm(x, (x.shape[-1],), eps=1e-5)
+```
+
+RTX 4060 Laptop、FP32、单 token Decode 历史案例中，完整分支 Visible / Selection 配对加速比为 **1.432× / 1.524×**。胜者来自模型动作无效后的本地回退。当前公开实验的 Prefill 本地组为 **1.362× / 1.343×**。两次实验的输入、模型决策与测量条件不同。加速范围仅限分支。作为反例，中心化乘法在 Selection 的完整入口点估计为 1.26×，配对差未超过噪声门槛，保留原实现。
+
+**离线复核** 使用 Python 3.12 和 uv，无需显卡、模型权重或 API。结果只在正式推荐时发布到任务根目录。
+
+```powershell
+$r = "results/open-$([guid]::NewGuid().ToString('N'))"
+Expand-Archive portfolio/open-ops.zip $r
+uv run --locked --isolated python -m benchmarks.open_ops "$r/open"
+uv run --locked --isolated kernelagent optimize verify "$r/legacy-branch"
+Get-Content "$r/open/branch/local/experiment.diff"
+```
+
+**运行自己的可信代码** 支持连续 CUDA 张量、直线函数和无状态模块，当前生成范围以逐元素和末轴归约为主。原地修改、动态控制流、无法证明的别名和共享中间值会被拒绝。模型默认关闭。
+
+```powershell
+uv sync --locked --python 3.12 --extra cuda --extra compiler --extra llm --extra graph --extra ui
+uv run --no-sync kernelagent optimize discover examples/source/gated_projection.py --run results/gates
+```
+
+[开放基准与归因](#开放基准与归因) · [计算图](#复核计算图和优化机会) · [优化区域与预算](#从整段入口发现可尝试的区域) · [工作台截图](portfolio/workbench.png)
 
 ## 快速开始
 
@@ -259,6 +284,32 @@ uv run --no-sync python -m benchmarks.discover_mlp $r --study --assets results/m
 uv run --no-sync --env-file .env python -m benchmarks.discover_mlp $r --study --assets results/model-assets/smol --live
 uv run --no-sync python -m benchmarks.discover_mlp $r --study
 uv run --no-sync python -m benchmarks.discover_mlp $r --rebuild --assets results/model-assets/smol
+```
+
+### 开放基准与归因
+
+[冻结任务定义和运行入口](benchmarks/open_ops.py) 包含开发 5 例、验证 4 例和留出 5 例。14 例全部进入分母，两个不安全入口静态拒绝。轻量任务限一个候选、9 对，6 个深入任务限三个候选、126 对。实际计时均采用 128 次预热、21 个块、每块 16 次、三轮 A/A 和交替 A/B。区域协议 v3 在每个比较前额外运行 1024 次基线并同步，耗时独立记录。正式实验在 i9-14900HX 上将实验进程固定到逻辑 CPU 24，其他机器应独立验证亲和性。GPU 锁仅覆盖 GPU 阶段，同一目录仍由任务锁互斥。
+
+- [KernelBench](https://github.com/ScalingIntelligence/KernelBench/tree/423217d9fda91e0c2d67e4a43bf62f96f6d104f1/KernelBench/level1) 的 23 Softmax、25 Swish 为 MIT 许可。只适配数学表达，改用小规模正态输入和三个种子，避免官方大张量超过显存。许可随包提供。没有使用官方排行榜协议。
+- [Transformers 4.57.6](https://github.com/huggingface/transformers/blob/v4.57.6/src/transformers/activations.py) 的 QuickGELU 用独立表达式对照已安装的官方实现。SmolLM2 分支使用真实权重、三条文本及 Prefill 激活。项目采用 Apache-2.0 许可。
+- [TorchVision 0.26.0](https://github.com/pytorch/vision/blob/v0.26.0/torchvision/models/resnet.py) 采用 BSD-3-Clause。用 ResNet-18 的 layer2.0 两路真实激活，截取加法与 ReLU，核对输出值。适配边界排除模块内部原地写入，三组输入是同一图像及其水平和垂直翻转。其余任务为自建结构测试。包内没有第三方模型、图片或激活。
+
+以下在线组使用相同的四个任务与 Visible 图。每组均有完整本地验证。Selection 仅选择已有路线，Feedback 可另外提出权重合并和启动配置。审计见 `region.json` 的 `result.decisions`，按候选 ID 关联 `trials` 和 `calls`。只有引用同区域已执行父候选和实际结果的不同动作才认作修订。旧协议缺少引用时标为 unknown。
+
+| 策略 | 候选 | 配对 | 请求 | 正式推荐 | 模型直接胜出 |
+|---|---:|---:|---:|---:|---:|
+| Local | 9 | 189 | 0 | 3/4 | — |
+| Selection | 10 | 162 | 10 | 2/4 | 0 |
+| Feedback | 8 | 108 | 9 | 1/4 | 0 |
+
+另有 9 次固定证据请求，只按选择逐步揭示 Local 已测路线的 Visible 结果，覆盖已知胜者不代表创造收益。部署几何均值只统计正式推荐，按每形状 10 万次、两场景较差值计算，不计搜索。实验按 Local 先行、两模型组交替顺序执行，可能受缓存影响。ResNet 本地任务从检查点恢复，缺失的整段搜索时间单列。
+
+**重新采集** 需要前述编译环境、下文 SmolLM2 权重目录、匹配的 TorchVision 0.26.0+cu128 和 Pillow。在 `results/model-assets` 放置 [公开图片 dog.jpg](https://github.com/pytorch/hub/raw/master/images/dog.jpg) 和 [ResNet-18 权重](https://download.pytorch.org/models/resnet18-f37072fd.pth)。TorchVision 仅供研究入口使用。可用 `uv pip install --no-deps --index-url https://download.pytorch.org/whl/cu128 torchvision==0.26.0+cu128` 安装。最后一条命令显式授权外部 API，最多 36 次，无自动重试。复算已有归档时请省略 `--assets` 与 `--live`。
+
+```powershell
+$r = 'results/new-open'
+uv run --no-sync python -m benchmarks.open_ops $r --assets results/model-assets
+uv run --no-sync --env-file .env python -m benchmarks.open_ops $r --assets results/model-assets --live
 ```
 
 ### 真实模型上的路线选择

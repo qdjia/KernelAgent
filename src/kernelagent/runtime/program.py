@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from kernelagent.agent.search import score
+from kernelagent.analysis.graph import valid_time
 from kernelagent.benchmarking.costs import estimate
 from kernelagent.benchmarking.pair import fingerprint
 from kernelagent.capture.attention_input import tensor_bytes
@@ -81,6 +82,19 @@ def compare(folder, scene, plan, binding, case, live=None, *, kernel=None, compi
                 rebuilt = inductor.record_restart(folder, case, validate(), context, kernel=kernel)
                 if not rebuilt[1]["passed"] or inductor.restart_failure([rebuilt], binary):
                     raise ValueError("execution could not be restored; see " + rebuilt[0].name)
+        if plan["version"] >= 3:
+            # Equal conditioning after API waits and compilation, outside timed intervals.
+            def settle():
+                import torch
+                start = perf_counter()
+                for _ in range(1024):
+                    live[0](*live[2])
+                torch.cuda.synchronize()
+                return (perf_counter()-start)*1000
+            warm = folder/f"settle-{scene}.json"
+            elapsed = cached(warm, context, settle)[0] if live else read_checkpoint(warm, context)
+            if not valid_time(elapsed):
+                raise ValueError("invalid conditioning cost")
         data[scene] = measure_pairs(folder, scene, dict(baseline=live[0], candidate=live[1]) if live else {},
                                     live[2] if live else (), timing, context, lambda *_: None, binding=binding,
                                     compiled=engine, quality=True, replay=not live)
@@ -88,6 +102,8 @@ def compare(folder, scene, plan, binding, case, live=None, *, kernel=None, compi
     pairs = data.get(scene, {}).get("pairs", [])
     result = dict(decision, check=check, pairs=len(pairs), gpu_ms=sum(p["gpu_wall_ms"] for p in pairs))
     if pairs:
+        if plan["version"] >= 3:
+            result.update(settle_ms=elapsed)
         result.update(stats={k:v for k,v in data[scene].items() if k not in ("pairs", "reused_pairs")})
     return result, data
 
@@ -149,14 +165,20 @@ def final(folder, spec, plan, winner, inputs):
         return result, "deployment_failed"
     if not all(c["passed"] for c in result["checks"].values()):
         return result, "validation_failed"
+    costs = entry_costs(winner, result, plan["expected_calls"], observed=True)
+    adjusted = entry_costs(winner, result, plan["expected_calls"])
+    outcome = "passed" if all(v and v["candidate_total_ms"] < v["baseline_total_ms"]
+                              for v in adjusted.values()) else "not_amortized"
+    return dict(result, costs=costs), outcome
+
+
+def entry_costs(winner, process, calls, *, observed=False):
+    """Keep observed first calls for audit. Never credit library startup to a patch."""
     costs = {}
-    for name, row in winner["entry"].items():
-        b, c = result["first_ms"][name]
+    for scene, row in winner["entry"].items():
+        first_b, first_c = process["first_ms"][scene]
         stats = row["stats"]
-        costs[name] = estimate(stats["baseline_ms"], stats["candidate_ms"], plan["expected_calls"],
-                               eager_first=b, compiled_first=c, wrapper=result["setup_ms"])
-    # Do not credit the patch with CUDA/library initialization paid by the first baseline.
-    if any(not v or v["candidate_total_ms"] >= min(v["baseline_total_ms"],
-               winner["entry"][k]["stats"]["baseline_ms"] * plan["expected_calls"]) for k, v in costs.items()):
-        return dict(result, costs=costs), "not_amortized"
-    return dict(result, costs=costs), "passed"
+        base = stats["baseline_ms"]
+        costs[scene] = estimate(base, stats["candidate_ms"], calls, eager_first=first_b if observed else min(base, first_b),
+                                compiled_first=first_c, wrapper=process["setup_ms"])
+    return costs

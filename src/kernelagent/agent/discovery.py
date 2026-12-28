@@ -1,17 +1,17 @@
 """Budgeted search on public program regions. Only the frozen shortlist sees Selection."""
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 
 from kernelagent.agent.decision import call_metrics
 from kernelagent.agent.model_api import model_settings
-from kernelagent.agent.regions import choose
+from kernelagent.agent.regions import attribution, choose
 from kernelagent.agent.search import baseline_drift
 from kernelagent.analysis import regions
 from kernelagent.analysis.graph import valid_time
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
-from kernelagent.capture.attention_input import pack_tensor
 from kernelagent.optimization.regions import implementation, opportunities, splice
 from kernelagent.runtime import inductor, program
 from kernelagent.runtime.inputs import (inputs_for, load_entry, profile_entry, validate_inputs, witness_plan)
@@ -19,6 +19,7 @@ from kernelagent.runtime.intake import specification
 from kernelagent.runtime.trials import cached, check_candidate, freeze_text, label_profile, read_checkpoint, sysinfo
 
 TIMING = dict(warmup=128, samples=21, block_size=16, rounds=3, rtol=.001, atol=.0001)
+GPU = Path.home()/".kernelagent/gpu-benchmark.lock"
 SCENES = ("visible", "selection", "final")
 
 
@@ -28,53 +29,55 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
 
     spec, body, normalized, _ = regions.parse(source, entry, normalize=True)
     lifted = regions.function(spec["names"], body)
-    with torch.no_grad(), execution_lock(Path.home()/".kernelagent/gpu-benchmark.lock"):
-        if captured is None:
-            if settings is None:
-                scenes, _ = specification(lifted, "op", constraints or {}, 64 << 20, None, 71)
-                settings = dict(TIMING, **scenes)
-            settings = validate_inputs(settings, lifted, "op")
-            if "final" not in settings:
-                raise ValueError("provide visible, selection and final")
-            captured = [inputs_for(c)[0] for c in (*settings["scenarios"], settings["final"])]
-            origin = settings
-        timing = {k: settings[k] for k in TIMING} if settings else TIMING
-        inputs = dict(zip(SCENES, captured, strict=True))
-        metadata = {k:program.metadata(v) for k,v in inputs.items()}
-        if len({fingerprint(v) for v in metadata.values()}) != 3:
-            raise ValueError("independent samples required")
-        unit = 3*timing["rounds"]
-        plan = dict(version=2, source=source, entry=spec["entry"], runtime=sysinfo(), timing=timing,
-                    environment=inductor.environment(), inputs=metadata, origin=origin, agent=agent,
-                    expected_calls=expected_calls, compiler=dict(expected_calls=expected_calls), contract=22,
-                    model=model_settings("planner")["planner_model"] if agent != "local" else None,
-                    limit=limit, budget=pair_budget if pair_budget is not None else unit*(4*limit+2))
-        if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
-            raise ValueError(f"expected 1..3 candidates, positive horizon and at least {unit} pairs")
-        if agent != "local" and not plan["model"]:
-            raise ValueError("provide the authorized planner using uv run --env-file .env")
-        if fingerprint(cached(root/"plan.json", fingerprint(plan), lambda: plan)[0]) != fingerprint(plan):
-            raise ValueError("stored plan differs")
-        freeze_text(root/"original.py", source)
-        freeze_text(root/"normalized.py", normalized)
-        if (root/"region.json").exists():
-            return verify(root)
-        baseline = program.entry(root/"original.py", spec)
-        target = program.entry(root/"normalized.py", spec)
+    with torch.no_grad(), execution_lock(root/".run.lock"):
+        with execution_lock(GPU):
+            if captured is None:
+                if settings is None:
+                    scenes, _ = specification(lifted, "op", constraints or {}, 64 << 20, None, 71)
+                    settings = dict(TIMING, **scenes)
+                settings = validate_inputs(settings, lifted, "op")
+                if "final" not in settings:
+                    raise ValueError("provide visible, selection and final")
+                captured = [inputs_for(c)[0] for c in (*settings["scenarios"], settings["final"])]
+                origin = settings
+            timing = {k: settings[k] for k in TIMING} if settings else TIMING
+            inputs = dict(zip(SCENES, captured, strict=True))
+            metadata = {k:program.metadata(v) for k,v in inputs.items()}
+            if len({fingerprint(v) for v in metadata.values()}) != 3:
+                raise ValueError("independent samples required")
+            unit = 3*timing["rounds"]
+            version = read_checkpoint(root/"plan.json")["version"] if (root/"plan.json").is_file() else 3
+            plan = dict(version=version, source=source, entry=spec["entry"], runtime=sysinfo(), timing=timing,
+                        environment=inductor.environment(), inputs=metadata, origin=origin, agent=agent,
+                        expected_calls=expected_calls, compiler=dict(expected_calls=expected_calls), contract=22,
+                        model=model_settings("planner")["planner_model"] if agent != "local" else None,
+                        limit=limit, budget=pair_budget if pair_budget is not None else unit*(4*limit+2))
+            if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
+                raise ValueError(f"expected 1..3 candidates, positive horizon and at least {unit} pairs")
+            if agent != "local" and not plan["model"]:
+                raise ValueError("provide the authorized planner using uv run --env-file .env")
+            if fingerprint(cached(root/"plan.json", fingerprint(plan), lambda: plan)[0]) != fingerprint(plan):
+                raise ValueError("stored plan differs")
+            freeze_text(root/"original.py", source)
+            freeze_text(root/"normalized.py", normalized)
+            if (root/"region.json").exists():
+                return verify(root)
+            baseline = program.entry(root/"original.py", spec)
+            target = program.entry(root/"normalized.py", spec)
 
-        def trace():
-            if reference:
-                prior = read_checkpoint(reference/"plan.json")
-                if fingerprint(dict(prior, agent=agent, model=plan["model"])) != fingerprint(plan):
-                    raise ValueError("shared Visible experiment conditions differ")
-                return read_checkpoint(reference/"profile.json", fingerprint(prior))
-            check = check_candidate(baseline, target, inputs["visible"], dict(timing, rtol=0, atol=0))
-            if not check["passed"]:
-                raise ValueError(f"normalization failed: {check}")
-            return label_profile(profile_entry(target, root/"normalized.py", inputs["visible"], graph=True),
-                                 normalized.splitlines(), "visible")
+            def trace():
+                if reference:
+                    prior = read_checkpoint(reference/"plan.json")
+                    if fingerprint(dict(prior, agent=agent, model=plan["model"])) != fingerprint(plan):
+                        raise ValueError("shared Visible experiment conditions differ")
+                    return read_checkpoint(reference/"profile.json", fingerprint(prior))
+                check = check_candidate(baseline, target, inputs["visible"], dict(timing, rtol=0, atol=0))
+                if not check["passed"]:
+                    raise ValueError(f"normalization failed: {check}")
+                return label_profile(profile_entry(target, root/"normalized.py", inputs["visible"], graph=True),
+                                     normalized.splitlines(), "visible")
 
-        profile = cached(root/"profile.json", fingerprint(plan), trace)[0]
+            profile = cached(root/"profile.json", fingerprint(plan), trace)[0]
         resumed = any(root.glob("*/local")) or (root/"calls.db").exists()
         started = perf_counter()
         result = search(root, plan, profile, spec, (baseline, inputs))
@@ -96,17 +99,19 @@ def boundary(root, cut, inputs, context):
         digests = {c["name"]:[a["digest"] for a in c["args"]] for c in cases}
         if len({tuple(d) for d in digests.values()}) != 3:
             raise ValueError("cut would reuse a held-out sample")
-        packed = [dict(c, args=[dict(a, data=pack_tensor(x)["data"]) for a,x in zip(c["args"],xs,strict=True)])
-                  for c,xs in zip(cases,values.values(),strict=True)]
-        witnesses = witness_plan(dict(scenarios=packed[:2], final=packed[-1]), digests)
+        witnesses = witness_plan(dict(scenarios=cases[:2], final=cases[-1]), digests, materialized=values)
         return [dict(c, witnesses=witnesses[c["name"]]) for c in cases]
 
-    cases = cached(path, context, freeze)[0] if inputs else read_checkpoint(path, context)
-    digests = {c["name"]:[a["digest"] for a in c["args"]] for c in cases}
-    if inputs and any(program.metadata(values[c["name"]]) != c["args"] for c in cases):
-        raise ValueError("region boundary changed")
-    witness_plan(dict(scenarios=cases[:2], final=cases[-1]), digests,
-                 sealed={c["name"]:c["witnesses"] for c in cases})
+    if inputs:
+        cases, reused = cached(path, context, freeze)
+    else:
+        cases, reused = read_checkpoint(path, context), True
+    if reused:
+        if inputs and any(program.metadata(values[c["name"]]) != c["args"] for c in cases):
+            raise ValueError("region boundary changed")
+        digests = {c["name"]:[a["digest"] for a in c["args"]] for c in cases}
+        witness_plan(dict(scenarios=cases[:2], final=cases[-1]), digests,
+                     sealed={c["name"]:c["witnesses"] for c in cases})
     return {c["name"]:c for c in cases}, values
 
 
@@ -149,6 +154,10 @@ def search(root, plan, profile, spec, live=None):
     blocked = False
 
     def test(t, phase, scene):
+        with execution_lock(GPU) if live else nullcontext():
+            return measure(t, phase, scene)
+
+    def measure(t, phase, scene):
         nonlocal remaining, blocked
         folder = root/t["id"]/phase
         folder_id = dict(candidate_id=t["id"], phase=phase, context=context)
@@ -205,6 +214,9 @@ def search(root, plan, profile, spec, live=None):
         code, _ = implementation(cut, action)
         key = fingerprint([action, code])[:20]
         parent = history[-1]["candidate"] if history else None
+        if plan["version"] >= 3:
+            parent = next((c["output"].get("parent") for c in calls
+                           if c["turn"] == len(history)+1 and "output" in c), None)
         trial = dict(id=key, parent=parent, action=action, local={}, entry={})
         trials.append(trial)
         local_gain = test(trial, "local", "visible")
@@ -265,11 +277,14 @@ def search(root, plan, profile, spec, live=None):
     if winners and not blocked:
         winner = max(winners, key=lambda t:min(r["score"] for r in t["entry"].values()))
         # Only copy a deployment into the public root after independent validation.
-        deployment, reason = program.final(root, spec, plan, winner, inputs)
+        with execution_lock(GPU) if live else nullcontext():
+            deployment, reason = program.final(root, spec, plan, winner, inputs)
         if reason == "passed":
             program.patch(root, plan["source"], patches[winner["id"]], replay)
             result["selected"] = winner["id"]
         result.update(deployment=deployment, reason=reason, recommended=reason == "passed")
+    if plan["version"] >= 3:
+        result["decisions"] = attribution(result)
     return result
 
 
@@ -278,7 +293,7 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] != 2 or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
+    if (plan["version"] not in (2, 3) or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
             or plan["agent"] not in ("local", "selection", "feedback", "cost-aware")
             or not 1 <= plan["limit"] <= 3 or plan["expected_calls"] < 1
             or len({fingerprint(plan["inputs"][k]) for k in SCENES}) != 3):
@@ -298,6 +313,8 @@ def verify(root):
         raise ValueError("unverified entry exposed as a deployment")
     if fingerprint(result) != fingerprint(saved):
         raise ValueError("program result differs from sealed evidence")
+    if plan["version"] == 2:
+        result["decisions"] = attribution(result)
     return result
 
 

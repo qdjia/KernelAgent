@@ -137,7 +137,7 @@ def measure_pairs(directory, name, functions, inputs, settings, context, progres
         identity = fingerprint([context, pair_id, order])
         record, cached_pair = (read_checkpoint(path, identity), True) if replay else cached(path, identity, benchmark)
         if binding is not None and "samples" in settings and (cached_pair or "arms" in binding):
-            verify_pair_record(record, pair_id, phase, order, binding, settings["samples"])
+            verify_pair_record(record, pair_id, phase, order, binding, settings["samples"], block=settings.get("block_size"))
         rounds.append({**record, "evidence": path.relative_to(directory).as_posix()})
         reused += int(cached_pair)
         progress(pair_id, cached_pair)
@@ -334,7 +334,7 @@ def verify_pair_samples(pair, samples, name):
         raise ValueError(f"CUDA sample medians differ: {name}")
 
 
-def verify_pair_record(pair, pair_id, phase, order, binding, samples):
+def verify_pair_record(pair, pair_id, phase, order, binding, samples, *, block=None):
     if ((pair["id"], pair["phase"], pair["order"], pair["binding"]) != (pair_id, phase, order, binding)
             or not valid_time(pair["gpu_wall_ms"])):
         raise ValueError(f"source pair binding differs: {pair_id}")
@@ -349,7 +349,11 @@ def verify_pair_record(pair, pair_id, phase, order, binding, samples):
     if ("interval" in binding) != ("host_ms" in pair):
         raise ValueError("measurement clocks differ from protocol")
     if "interval" in binding:
-        verify_intervals(pair, binding["interval"]["calls_per_sample"])
+        # The stability crossover binds the block through its frozen timing protocol.
+        count = binding["interval"].get("calls_per_sample", block)
+        if type(count) is not int or count < 1 or block is not None and count != block:
+            raise ValueError("inconsistent interval block")
+        verify_intervals(pair, count)
     if "arms" in binding:
         expected = [arm_record([binding, pair_id], j, binding["arms"][role]["symbol"],
                                binding["arms"][role]["binary"], 1, binding["calls_per_arm"], pair["samples_ms"][j])

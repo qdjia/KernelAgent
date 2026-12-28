@@ -151,6 +151,32 @@ class BackendTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     @isolated_profile
+    def test_region_wait_releases_only_gpu_lock(self):
+        from kernelagent.agent.discovery import GPU, run, verify
+        from kernelagent.agent.model_api import ModelReply
+        from kernelagent.benchmarking.pair import execution_lock
+
+        source = "import torch\ndef area(z): return torch.exp(z) * z\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def stop(role, config, prompt, payload):
+                with execution_lock(GPU), self.assertRaises(RuntimeError):
+                    with execution_lock(root/".run.lock"):
+                        self.fail("same task can be submitted during API wait")
+                self.assertEqual(payload["visible"], [])
+                self.assertNotIn("final", payload)
+                return ModelReply(json.dumps(dict(option=0, hypothesis="short horizon", risk="noise")), {})
+
+            with patch.dict("os.environ", KERNELAGENT_PLANNER_MODEL="scripted"), patch(
+                    "kernelagent.agent.decision.ChatBackend.complete", side_effect=stop) as api:
+                run(root, source, agent="feedback")
+                result = run(root, source, agent="feedback")
+                api.assert_called_once()
+            self.assertEqual(result["decisions"][0]["source"], "stop")
+            self.assertEqual(verify(root)["used_pairs"], 0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @isolated_profile
     def test_inline_regions_and_independent_edits(self):
         from kernelagent.analysis import regions
         from kernelagent.agent.discovery import independent
