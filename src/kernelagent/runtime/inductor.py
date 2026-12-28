@@ -16,7 +16,7 @@ from kernelagent.optimization.native import native_candidate
 from kernelagent.runtime.inputs import MAX_WITNESSES, witness_indices
 from kernelagent.runtime.triton import Direct, launch_block, row_anchor, symbol
 
-POLICY_VERSION = 16
+POLICY_VERSION = 17
 CONFIG = dict(backend="inductor", mode="default", fullgraph=True, dynamic=False)
 
 

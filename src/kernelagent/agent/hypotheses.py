@@ -1,4 +1,5 @@
 """One bounded Visible planning decision and at most one experimental follow-up."""
+from statistics import median
 from kernelagent.agent.decision import InvalidFacts, audit_call
 from kernelagent.analysis.graph import references, valid_time
 from kernelagent.benchmarking.pair import fingerprint
@@ -23,7 +24,7 @@ traffic is measured. A small grid is a reason to test a configuration, not proof
 An action's block is fixed. Only choose among the supplied keys, including stop."""
 
 
-def cost_forecast(plan, history):
+def cost_forecast(plan, history, decisions=(), attempts=(), budget=None):
     """Scheduling estimates only. No predicted time can establish a recommendation."""
     region = plan["agent"].get("region")
     remaining = plan["limits"]["max_candidates"] - len(history)
@@ -31,6 +32,19 @@ def cost_forecast(plan, history):
     # Frozen laptop priors: 46.57 s / 12 requests, ~0.5 s per Visible
     # comparison plus up to ~1.7 s for first dispatch in the prior study.
     forecast = dict(request_ms=3880, remaining_experiment_ms=remaining * 2200)
+    if plan.get("contract", 0) >= 22:
+        calls_ms = [d["audit"]["elapsed_ms"] for d in decisions if d["audit"]["status"] == "validated"]
+        costs = []
+        for trial in attempts:
+            visible = trial["measurements"].get("visible")
+            if visible:
+                prep = trial["correctness"]["visible"].get("execution", {})
+                costs.append(prep.get("elapsed_ms", 0) + sum(p["gpu_wall_ms"] for p in visible["pairs"]))
+        if budget is not None:
+            remaining = min(remaining, budget // plan["limits"]["pairs_per_candidate"])
+        forecast.update(request_ms=median(calls_ms) if calls_ms else 3880,
+                        request_samples=len(calls_ms), visible_samples=len(costs),
+                        remaining_experiment_ms=remaining * (median(costs) if costs else 2200))
     if region:
         if (set(region) != {"entry_us", "layer_us", "share", "calls"}
                 or not all(valid_time(region[k]) and region[k] > 0 for k in ("entry_us", "layer_us"))
@@ -88,7 +102,7 @@ EFFECTS = {
 }
 
 
-def request(source, goal, profile, options, budget, plan, history, decisions):
+def request(source, goal, profile, options, budget, plan, history, decisions, *, forecast=None):
     guided = plan.get("contract", 0) >= 15
     graph = profile.get("graph") or {}
     nodes = [dict(id=n["id"], op=n["operator"], inputs=list(references(n["arguments"]))[:8],
@@ -136,7 +150,7 @@ def request(source, goal, profile, options, budget, plan, history, decisions):
     observed = sum(r["kernel_count"] for r in profile["rows"])
     extra = {}
     if plan.get("contract", 0) >= 21:
-        extra["estimates"] = cost_forecast(plan, history)
+        extra["estimates"] = forecast or cost_forecast(plan, history)
     if plan.get("contract", 0) >= 19:
         extra.update(device=plan["runtime"]["device"], native_scope="Full entry including casts and affine operations; no JIT",
                      baseline="Eager; stop retains prior eligible results or original")

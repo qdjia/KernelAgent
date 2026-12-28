@@ -12,7 +12,7 @@ from benchmarks.evaluate_agent import LLAMA, WARM_TIMING, cache_diagnostics, rea
 from benchmarks.evaluate_triton import check_pairs, contrast, verify_direct
 from kernelagent.evidence.verify import open_source_evidence
 from kernelagent.studies.model_transfer import ForwardSteps, LAYER, STAGE_SETTINGS, logit_check
-from kernelagent.studies.callsite import context_identity, verify_context, verify_legacy_context
+from kernelagent.studies.callsite import PEAK_SCOPE, context_identity, verify_context, verify_legacy_context
 from kernelagent.runtime.inputs import inputs_for, load_entry, measure_entry
 from kernelagent.runtime.trials import check_candidate, measure_pairs
 from kernelagent.benchmarking.experiment import load_object, save_result
@@ -95,7 +95,8 @@ def capture(assets, path):
     for dtype in ("float32", "float16"):
         model, tokenizer, assets_hash, version = load_smol(assets, REVISION, LAYER, dtype)
         layer = model.model.layers[LAYER]
-        names = [name for name, module in layer.named_children() if type(module) is modeling_llama.LlamaRMSNorm]
+        names = [name for name, module in layer.named_children() if
+                 getattr(module, "variance_epsilon", 0) > 0 and module.weight.ndim == 1]
         with torch.no_grad():
             reports = survey(model, tokenizer, PROMPTS[0], names)
         meta["profiles"].update({phase + dtype[-2:]: r for phase, r in reports.items()})
@@ -133,6 +134,15 @@ def capture(assets, path):
         for phase, rows in scenes.items():
             meta["tasks"][phase + dtype[-2:]] = dict(source=source, rows=rows)
     save_result(path, meta)
+
+
+def process_mask():
+    import ctypes
+
+    mask, system = ctypes.c_size_t(), ctypes.c_size_t()
+    if not ctypes.windll.kernel32.GetProcessAffinityMask(ctypes.c_void_p(-1), ctypes.byref(mask), ctypes.byref(system)):
+        raise ctypes.WinError()
+    return mask.value
 
 
 def context_control(assets, folder, summary, spec, capture, identity, trial):
@@ -265,6 +275,9 @@ def context_control(assets, folder, summary, spec, capture, identity, trial):
                         restored=restored, restored_hash=digest(forward()), baseline_hash=digest(logits),
                         candidate_hash=digest(actual), repeat_hash=digest(repeat),
                         peak_allocated=torch.cuda.memory_allocated())
+        if "schedule" in identity:
+            evidence.update(threads=torch.get_num_threads(), affinity=process_mask(),
+                            peak_scope=PEAK_SCOPE)
         verify_context(evidence, identity, capture, timing)
         binding, protocol = context_spec(spec, scope, evidence)
         if scope == "layer":
@@ -293,12 +306,8 @@ def pilot(root, reference, collect=False, *, affinity=False):
     from kernelagent.benchmarking.quality import intervals
     from kernelagent.studies.calibration import gpu_snapshot
 
-    if collect and affinity:
-        import ctypes
-        mask, system = ctypes.c_size_t(), ctypes.c_size_t()
-        api = ctypes.windll.kernel32
-        if not api.GetProcessAffinityMask(api.GetCurrentProcess(), ctypes.byref(mask), ctypes.byref(system)) or mask.value.bit_count() != 1:
-            raise ValueError("--pinned requires a single logical CPU in the process affinity mask")
+    if collect and affinity and process_mask().bit_count() != 1:
+        raise ValueError("--pinned requires a single logical CPU in the process affinity mask")
     path = root/("pinned.json" if affinity else "pilot.json")
     data = load_object(path) if path.exists() else {}
     negative = root/("negative-pinned.json" if affinity else "negative-default.json")
@@ -379,7 +388,7 @@ def chosen_archive(root, key, suite, folder, summary):
     yield folder, summary, trial["candidate_id"]
 
 
-def controls(root, assets=None):
+def controls(root, assets=None, pinned=False):
     """Post-search diagnostics. Never supply these results to an agent."""
     record = load_object(root/"capture.json")
     suite = load_object(root/"suite.json")
@@ -419,7 +428,7 @@ def controls(root, assets=None):
                 chosen = chosen_archive(root, key, suite, folder, s) if suite["contract"] >= 21 else nullcontext()
                 with chosen as selected:
                     for scope in scopes:
-                        site = root/f"{scope}.json"
+                        site = root/("pinned" if pinned else ".")/f"{scope}.json"
                         spec = direct["spec"]
                         if suite["contract"] < 21:
                             outcome = load_object(site)
@@ -429,6 +438,8 @@ def controls(root, assets=None):
                         else:
                             bundle, summary, diagnostic = selected
                             identity, trial = context_identity(summary, record, key, scope, diagnostic)
+                            if suite["contract"] >= 22:
+                                identity["schedule"] = "single" if pinned else "default"
                             if scope == "layer" and task["region"]["share"] and "visible" in trial["measurements"]:
                                 speedup = trial["measurements"]["visible"]["speedup"]
                                 gain = task["region"]["share"] * (1 - 1/speedup)
@@ -468,4 +479,4 @@ if __name__ == "__main__":
         with execution_lock(Path.home()/".kernelagent/gpu-benchmark.lock"):
             capture(args.capture, args.root/"capture.json")
     else:
-        controls(args.root, args.assets)
+        controls(args.root, args.assets, args.pinned)

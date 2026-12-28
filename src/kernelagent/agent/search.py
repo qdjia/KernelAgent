@@ -6,6 +6,7 @@ from kernelagent.agent.feedback import MEASURED_OUTCOMES, adapt, observation, pu
 from kernelagent.analysis.execution import validate_execution
 from kernelagent.analysis.graph import valid_time
 from kernelagent.benchmarking.pair import fingerprint
+from kernelagent.benchmarking.quality import SHIFT
 from kernelagent.optimization.catalog import validate_request
 from kernelagent.optimization.fusion import revise
 from kernelagent.optimization.proposals import CONTEXT_LIMIT, CONTEXT_REJECTION, proposal_decision
@@ -136,13 +137,44 @@ def choose(remaining, previous, goal, budget, settings, journal, turn, backend, 
     return decision
 
 
-def podium(attempts):
-    if attempts and attempts[-1]["outcome"].startswith("measurement_"):
+def baseline_drift(attempts):
+    """Compare like-for-like baselines. Unattributable instability vetoes the run."""
+    centers = {}
+    for trial in attempts:
+        for scene, row in trial["measurements"].items():
+            quality = row["quality"]
+            values = centers.setdefault(scene, [])
+            values.append(row["baseline_ms"])
+            if max(values) > SHIFT * min(values):
+                return True
+            if quality["status"] == "stable":
+                continue
+            if quality["status"] != "unstable" or not quality["issues"]:
+                return True
+            for issue in quality["issues"]:
+                if issue["kind"] == "spike":
+                    continue
+                source = issue["source"][0]
+                if issue["kind"] == "early_late":
+                    pair_id, side = source.rsplit("/", 1)
+                    pair = next(p for p in row["pairs"] if p["id"] == pair_id)
+                    if pair["order"][int(side)] == "candidate":
+                        continue
+                elif source == "candidate" or "-aa-candidate-" in source:
+                    continue
+                return True
+    return False
+
+
+def podium(attempts, *, independent=False):
+    if independent and baseline_drift(attempts):
+        return []
+    if not independent and attempts and attempts[-1]["outcome"].startswith("measurement_"):
         return []
     return sorted((row for row in attempts if row["score"] is not None), key=lambda row: (-row["score"], row["candidate_id"]))
 
 
-def next_turn(catalog, attempts, limits, proposals, reserved=0):
+def next_turn(catalog, attempts, limits, proposals, reserved=0, *, isolate=False):
     """Derive the legal options from committed work, including the last affordable proposal slot."""
     budget = limits["pair_budget"] - reserved - sum(len(trial_pairs(t)) for t in attempts)
     tried = {t["candidate_id"] for t in attempts}
@@ -172,7 +204,8 @@ def next_turn(catalog, attempts, limits, proposals, reserved=0):
                      or not exhausted and r["id"].split("-", 1)[0] not in blocked]
     last = attempts[-1]["outcome"] if attempts else ""
     pure_model = proposals and not catalog.get("mixed")
-    alternative = any(r["id"].startswith("native-") for r in catalog["eligible"])
+    alternative = (not baseline_drift(attempts) if isolate else
+                   any(r["id"].startswith("native-") for r in catalog["eligible"]))
     if last.startswith("measurement_") and not (alternative and remaining and last == "measurement_unstable"):
         stop = last
     elif not catalog["eligible"]:
@@ -326,9 +359,10 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
     decisions = []
     skips = []
     guided = agent and plan["contract"] >= 15
+    independent = bool(policy and tuning and plan["contract"] >= 22)
     revision = direct = None
     while True:
-        options, model_turn, budget, stop = next_turn(catalog, attempts, limits, proposals, reserved)
+        options, model_turn, budget, stop = next_turn(catalog, attempts, limits, proposals, reserved, isolate=independent)
         if plan and plan.get("pilot", {}).get("status") == "failed":
             stop = "calibration_failed"
         started = perf_counter()
@@ -374,15 +408,14 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
             elif adaptive and history:
                 options, reason = adapt(source, catalog, options, history, model_turn, legacy=plan["contract"] == 4)
             trigger = hypotheses.call_reason(options, history, plan) if guided and authorized else None
-            forecast = (hypotheses.cost_forecast(plan, history)
-                        if trigger and agent["strategy"] == "cost-aware" else None)
-            skip = forecast and hypotheses.cost_skip(options, forecast)
+            forecast = hypotheses.cost_forecast(plan, history, decisions, attempts, budget) if trigger and guided else None
+            skip = hypotheses.cost_skip(options, forecast) if forecast and agent["strategy"] == "cost-aware" else None
             if skip:
                 skips.append(dict(turn=number, reason=skip, estimates=forecast))
             elif guided and authorized and not trigger:
                 skips.append(dict(turn=number, reason="failed_check" if history else "single_route"))
             elif authorized:
-                payload = hypotheses.request(source, goal, visible, options, budget, plan, history, decisions)
+                payload = hypotheses.request(source, goal, visible, options, budget, plan, history, decisions, forecast=forecast)
                 if guided:
                     payload.update(used_pairs=sum(len(trial_pairs(t)) for t in attempts), trigger=trigger)
                 step = hypotheses.decide(directory, stage, closed or folder.exists(), plan, settings, journal,
@@ -400,7 +433,7 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
                     break
                 options = sorted(options, key=lambda item: item["id"] != step["selected"])
                 reason = "agent_choice" if step["audit"]["status"] == "validated" else "agent_fallback"
-            leaders = podium(attempts)
+            leaders = podium(attempts, independent=independent)
             decision = dict(action=reason, static_first=first, available=budget, reserved=reserved,
                             best=leaders[0]["candidate_id"] if leaders else None,
                             previous=history[-1]["id"] if history else None,
@@ -456,7 +489,7 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
             observed = None
             code = (folder / "candidate.py").read_bytes().decode() if trial["candidate_sha256"] else None
             if (plan["trace_feedback"] and "implementation" not in candidate and not traced and trial["outcome"] == "within_noise"
-                    and not next_turn(catalog, attempts, limits, proposals, reserved)[3]):
+                    and not next_turn(catalog, attempts, limits, proposals, reserved, isolate=independent)[3]):
                 observed, _ = stage(folder / "trace.json", fingerprint([key, trial["candidate_sha256"]]),
                                     lambda: trace(folder), closed=closed or (folder / "feedback.json").exists())
                 validate_execution(observed, plan["entry"], {"visible": plan["input_digests"]["visible"]},
@@ -480,8 +513,8 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
             f"{i+1:02d}" for i in range(len(attempts))}:
         raise ValueError("unexpected trial outside visible search")
     progress("reviewing", None, attempts)
-    denied = stop in ("direct_restart_failed", "measurement_unstable")
-    ranked = [] if denied else podium(attempts)
+    denied = stop == "direct_restart_failed" or stop == "measurement_unstable" and (not independent or direct)
+    ranked = [] if denied else podium(attempts, independent=independent)
 
     def review_visible():
         hidden = settings.get("holdouts")
@@ -546,10 +579,18 @@ def search(directory, catalog, limits, settings, goal, context, journal, attempt
                 attempts[i]["discarded_pairs"] = screen["discarded_pairs"]
             outcome = attempts[i]["outcome"]
             unspent -= len(trial_pairs(screen))
-            if outcome.startswith("measurement_"):
+            if outcome.startswith("measurement_") and (not independent or baseline_drift(attempts)):
                 unstable = outcome
         budget += unspent
-        ranked = [] if unstable or not shortlist else podium(attempts)
+        if independent and baseline_drift(attempts):
+            unstable = "baseline_drift"
+        # The reserved Selection schedule is the single independent confirmation.
+        # Never promote an unmeasured runner-up or spend Final on a retry.
+        ranked = [] if unstable or not shortlist else podium(attempts, independent=independent)
+        if independent:
+            ranked = [t for t in ranked if "selection" in t["measurements"]]
+            if ranked and stop == "measurement_unstable":
+                stop = "local_instability_confirmed_leader"
         if direct and ranked and ranked[0] is attempts[-1] and attempts[-2] in ranked and not all_faster({"direct": direct}):
             ranked = [t for t in ranked if t is not attempts[-1]]
         if unstable:

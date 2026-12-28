@@ -132,9 +132,16 @@ def parser():
 
     optimize = commands.add_parser("optimize", help="profile and optimize a trusted PyTorch source file")
     source_commands = optimize.add_subparsers(dest="optimize_command", required=True)
+    discover = source_commands.add_parser("discover", help="inspect a function or stateless Module.forward")
+    discover.add_argument("source", type=Path)
+    discover.add_argument("--entry")
+    config = discover.add_mutually_exclusive_group()
+    config.add_argument("--constraints", type=json.loads)
+    config.add_argument("--inputs", type=Path)
+    discover.add_argument("--run", type=Path, metavar="DIRECTORY", help="execute trusted code and verify one region")
     source_start = source_commands.add_parser("start")
     source_commands.add_parser("probe", help="run one isolated CUDA Inductor capability check")
-    rebuild = source_commands.add_parser("rebuild", help="execute and check a TRUSTED compiled recommendation")
+    rebuild = source_commands.add_parser("rebuild", help="execute and check a TRUSTED native or compiled recommendation")
     rebuild.add_argument("archive", type=Path)
     source_start.add_argument("--backend", choices=("eager", "auto", "inductor", "triton"), default="eager")
     source_start.add_argument("--agent", choices=("planner", "feedback", "cost-aware"),

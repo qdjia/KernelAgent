@@ -7,6 +7,8 @@ from kernelagent.runtime.inputs import packed_tensor
 from kernelagent.runtime.trials import verify_check
 from kernelagent.studies.model_transfer import verify_logits
 
+PEAK_SCOPE = "process CUDA allocated during pairs including resident weights and checks"
+
 
 def context_identity(summary, capture, key, scope, diagnostic=None):
     selected = summary["selected"]
@@ -40,6 +42,12 @@ def verify_context(outcome, identity, capture, timing):
             or outcome.get("tokens") != row["tokens"] or type(outcome.get("peak_allocated")) is not int
             or outcome["peak_allocated"] <= 0):
         raise ValueError("identity, tokens, restoration or memory evidence differs")
+    if "schedule" in identity:
+        threads, mask = outcome["threads"], outcome["affinity"]
+        if (type(threads) is not int or threads <= 0 or type(mask) is not int or mask <= 0
+                or (identity["schedule"] == "single") != (mask.bit_count() == 1)
+                or outcome["peak_scope"] != PEAK_SCOPE):
+            raise ValueError("CPU schedule or allocation scope differs")
     checks = outcome["sites"]
     if (set(checks) != set(identity["sites"]) or
             checks[capture["site"]]["weight"] != sha256(packed_tensor(row["args"][1])).hexdigest() or
@@ -87,4 +95,3 @@ def verify_legacy_context(row, outcome, timing, scope):
         verify_check(row, outcome[output], timing)
         if not outcome[output]["passed"]:
             raise ValueError("failed call-site validation")
-

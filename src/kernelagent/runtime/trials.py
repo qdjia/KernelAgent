@@ -187,6 +187,13 @@ def freeze_text(path, text):
         raise ValueError(f"frozen source artifact changed: {path.name}")
 
 
+def label_profile(profile, lines, name):
+    for index, row in enumerate(profile["rows"], 1):
+        row["id"] = f"{name}/op-{index}"
+        row["expression"] = lines[row["line"] - 1].strip() if row["line"] else None
+    return profile
+
+
 def profile_baseline(directory, job, source, inputs_text, context, cases, settings, *, references=None, seed=None):
     path = directory / "original.py"
     freeze_text(path, source)
@@ -221,9 +228,7 @@ def source_profiles(baseline, path, source, cases, references, settings, graph_v
                 raise InvalidInput(f"{name}: baseline replay differs from captured output: {error}") from error
         visible = name == "visible" if "final" in settings else name not in holdouts
         profile = profile_entry(baseline, path, inputs, graph=bool(graph_version and visible), graph_version=graph_version)
-        for index, row in enumerate(profile["rows"], 1):
-            row["id"] = f"{case['name']}/op-{index}"
-            row["expression"] = lines[row["line"] - 1].strip() if row["line"] else None
+        label_profile(profile, lines, name)
         if capture_check is not None:
             profile["capture_check"] = capture_check
         profiles.append({"name": name, "input_sha256": digests, **profile})

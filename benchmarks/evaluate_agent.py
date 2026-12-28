@@ -112,6 +112,8 @@ def real_study(record, contract):
                                 region=dict(entry_us=target["per_call_us"], layer_us=region["layer"]["per_call_us"],
                                             share=target["share"], calls=target["calls"]))
     modes = MODES + ["cost-aware"] if contract >= 21 else MODES
+    if contract >= 22:
+        modes = ["feedback", "local", "cost-aware"]
     order = [[name, 0, mode] for i, name in enumerate(cases) for mode in rotate(modes, i)]
     return dict(cases=cases, order=order, limits=dict(LIMITS, kernel_search="single"), goal=GOAL,
                 contract=contract, prompt=fingerprint(GUIDED), capture=fingerprint(record),
@@ -245,7 +247,8 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False, 
     frozen = load_object(path)
     ids, expected = frozen.pop("ids"), frozen.pop("model")
     max_calls = sum({"local": 0, "planner": 1, "feedback": 2, "cost-aware": 2}[m] for _, _, m in definition["order"])
-    if real:
+    retry = real and contract < 22
+    if retry:
         max_calls += sum(m != "local" for _, _, m in definition["order"])
     if (definition != frozen or (live and expected != model) or len(ids) != len(set(ids))
             or len(ids) != len(definition["order"]) or max_calls > (36 if dual or real else 30 if rows else 40)):
@@ -269,7 +272,7 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False, 
             if first and mode == "local":
                 continue
             print("collecting", label, repeat, mode, file=sys.stderr, flush=True)
-            collect(root, task, mode, uid, target, limits, retry_transient=real)
+            collect(root, task, mode, uid, target, limits, retry_transient=retry)
         with open_source_evidence(target) as (folder, proof):
             s = load_object(folder / "summary.json")
             plan = load_object(folder / "plan.json")["result"]
@@ -278,7 +281,7 @@ def records(root, live=False, first=False, local=False, rows=False, dual=False, 
             agent = None if mode == "local" else dict(strategy=mode, model=expected)
             if agent and "region" in task:
                 agent["region"] = task["region"]
-            if agent and contract >= 20 and not real:
+            if agent and contract >= 20 and not retry:
                 agent["retry_transient"] = False
             decisions = s.get("agent_decisions", [])
             for decision in decisions:
@@ -341,6 +344,66 @@ def cache_diagnostics(root, folder, plan, summary, live, prefix=""):
             print("diagnostic only", path.name, diagnostic["estimate"], file=sys.stderr)
 
 
+def fixed_routes(root, live):
+    """Counterfactual choices only. Reveal one measured Visible record after each action."""
+    from kernelagent.agent import hypotheses
+    from kernelagent.agent.decision import CallJournal, call_metrics
+    from kernelagent.runtime.trials import cached, read_checkpoint
+
+    def stage(path, identity, produce, *, closed):
+        return (read_checkpoint(path, identity), True) if closed else cached(path, identity, produce)
+
+    suite = load_object(root/"suite.json")
+    if suite["contract"] != 22 or len(suite["cases"]) != 4:
+        raise ValueError("expected the frozen four-workload contract 22 comparison")
+    for key, task in suite["cases"].items():
+        with open_source_evidence(root/f"{key}-0-local.zip") as (folder, _):
+            s = load_object(folder/"summary.json")
+            plan = load_object(folder/"plan.json")["result"]
+            visible = load_object(folder/"profile.json")["result"][0]
+        if visible["name"] != "visible" or s["inputs"] != task["settings"]:
+            raise ValueError("invalid common evidence")
+        trials = {t["candidate_id"]: t for t in s["attempts"]}
+        feedback = {t["candidate_id"]: t for t in s["feedback"]}
+        shortlist = s["selection"]["eligible"][:2]
+        if len(shortlist) != 2 or {o["id"] for o in shortlist} != trials.keys():
+            raise ValueError("both leading public routes need common measurements")
+        for mode in ("local", "feedback", "cost-aware"):
+            directory = root/"fixed"/key/mode
+            if mode != "local":
+                plan["agent"] = dict(strategy=mode, model=suite["model"], region=task["region"], retry_transient=False)
+                if live:
+                    directory.mkdir(parents=True, exist_ok=True)
+                    settings = model_settings("planner", timeout=75, planner_calls=2, max_tokens=1024)
+                    if settings["planner_model"] != plan["agent"]["model"]:
+                        raise ValueError("fixed comparison requires the online model")
+            options = shortlist
+            steps, seen, history = [], [], []
+            budget = plan["limits"]["pair_budget"]
+            for turn in (1, 2):
+                action = options[0]["id"]
+                if mode != "local":
+                    forecast = hypotheses.cost_forecast(plan, history, steps, seen, budget)
+                    trigger = hypotheses.call_reason(options, history, plan)
+                    if trigger and not (mode == "cost-aware" and hypotheses.cost_skip(options, forecast)):
+                        payload = hypotheses.request(task["source"], GOAL, visible, options, budget, plan,
+                                                     history, steps, forecast=forecast)
+                        payload.update(used_pairs=plan["limits"]["pair_budget"]-budget, trigger=trigger)
+                        step = hypotheses.decide(directory, stage, not live, plan, settings if live else None,
+                            CallJournal(directory/"calls.db", plan["run_id"]), None, payload, turn)
+                        steps.append(step)
+                        action = step["selected"]
+                if action == "stop":
+                    break
+                history.append(feedback[action])
+                seen.append(trials[action])
+                budget -= len(trials[action]["measurements"].get("visible", {}).get("pairs", []))
+                options = [o for o in options if o["id"] != action]
+            costs = call_metrics([d["audit"] for d in steps])
+            route = [t["candidate_id"] for t in seen]
+            print(key, mode, route, "includes verified winner", s["selected"] in route, costs)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -349,6 +412,7 @@ if __name__ == "__main__":
     suite.add_argument("--dual", action="store_true", help="dependent row reductions with captured logits")
     suite.add_argument("--rows", action="store_true", help="last-axis reduction suite and independent control")
     parser.add_argument("--cache-check", action="store_true", help="require cold/reuse row diagnostics, collect with --live")
+    parser.add_argument("--fixed", action="store_true", help="compare routes on common local evidence")
     parser.add_argument("--brief", action="store_true", help="show verified operator decisions and costs as a short table")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--first", action="store_true", help="one missing live task only")
@@ -356,7 +420,9 @@ if __name__ == "__main__":
     group.add_argument("--replay", action="store_true", help="offline verification (default)")
     group.add_argument("--live", action="store_true", help="collect missing tasks with real API")
     args = parser.parse_args()
-    rows = list(records(args.root, args.first or args.live, args.first, args.local, args.rows, args.dual, args.real))
+    if args.fixed and (not args.real or args.first or args.local):
+        parser.error("--fixed requires --real with a complete study")
+    rows = list(records(args.root, args.first or args.live and not args.fixed, args.first, args.local, args.rows, args.dual, args.real))
     frozen = load_object(args.root/"suite.json")
     report = dict(planned=len(frozen["order"]), verified=len(rows), groups=results(rows))
     complete = len(rows) == report["planned"] and not (args.first or args.local)
@@ -376,8 +442,11 @@ if __name__ == "__main__":
     path = args.root / "metrics.json"
     if complete and path.exists() and fingerprint(load_object(path)) != fingerprint(report):
         raise ValueError("study metrics differ from verified experiments")
-    if args.live and complete and not path.exists():
+    if args.live and not args.fixed and complete and not path.exists():
         save_result(path, report)
+    if args.fixed:
+        fixed_routes(args.root, args.live)
+        raise SystemExit
     if args.real and complete:
         report["best_observed"] = best_observed(report["groups"])
     if args.brief:

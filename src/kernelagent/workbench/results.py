@@ -372,7 +372,9 @@ def show_candidate_comparison(source, summary):
     outcomes = {"measurement_unstable": "运行状态漂移", "measurement_insufficient_data": "测量样本不足", "passed": "通过验收", "within_noise": "收益未超过波动", "regression": "场景性能回退",
                 "correctness_failed": "正确性失败", "untried": "未尝试", "proposal_rejected": "提案被拒绝",
                 "keep_original": "建议保留原实现"}
-    stops = {"measurement_unstable": "运行状态漂移，停止测量", "measurement_insufficient_data": "测量样本不足", "candidate_limit": "达到候选上限", "pair_budget": "剩余预算不足以完成另一候选", "all_candidates_attempted": "候选已全部尝试",
+    stops = {"baseline_drift": "基线漂移或稳定性证据不足，保留原实现",
+             "local_instability_confirmed_leader": "局部不稳定，领先候选已独立确认",
+             "measurement_unstable": "运行状态漂移，停止测量", "measurement_insufficient_data": "测量样本不足", "candidate_limit": "达到候选上限", "pair_budget": "剩余预算不足以完成另一候选", "all_candidates_attempted": "候选已全部尝试",
              "keep_original": "模型建议保留原实现", "all_proposals_rejected": "提案预算已用完，未通过静态检查",
              "no_eligible_candidate": "没有合法候选", "agent_stop": "模型停止探索，保留已完成的实验",
              "single_shot": "单轮调度完成", "revision_complete": "已完成配置直接对照",

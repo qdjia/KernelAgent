@@ -29,21 +29,26 @@ def rebuild(archive):
     from kernelagent.runtime.inductor import environment, prepare
     from kernelagent.runtime.inputs import verify_materialized
     from kernelagent.evidence.verify import open_source_evidence
-    from kernelagent.runtime.trials import sysinfo
+    from kernelagent.runtime.trials import check_candidate, sysinfo
 
     with open_source_evidence(archive) as (folder, proof), torch.no_grad():
         summary = load_object(folder / "summary.json")
-        if "deployment" not in summary:
+        if not summary["recommended"]:
             return dict(failure="no_recommendation")
-        spec = summary["deployment"]
-        if spec["runtime"] != sysinfo() or spec["environment"] != environment():
-            return dict(failure="environment_mismatch")
-        kernel = symbol(spec["candidate_id"])
-        base, candidate = entries(folder / "original.py", folder / spec["source"], spec["entry"],
-                                  kernel, spec["source_sha256"])
-        settings = summary["inputs"]
         plan = load_object(folder / "plan.json")["result"]
-        if "alternates" not in plan:
+        settings = summary["inputs"]
+        if not torch.cuda.is_available():
+            return dict(failure="unavailable", kind="no_cuda", stage="setup")
+        if "final" not in settings:
+            return dict(failure="insufficient", kind="no_independent_inputs")
+        spec = summary.get("deployment")
+        if summary["runtime"] != sysinfo() or spec and spec["environment"] != environment():
+            return dict(failure="environment_mismatch")
+        winner = next(t for t in summary["attempts"] if t["candidate_id"] == summary["selected"])
+        kernel = symbol(summary["selected"])
+        base, candidate = entries(folder/"original.py", folder/"candidate.py", plan["entry"],
+                                  kernel, winner["candidate_sha256"])
+        if spec and "alternates" not in plan:
             plan["alternates"] = witness_plan(settings, plan["input_digests"])
         results = {}
         for case in [*settings["scenarios"], settings["final"]]:
@@ -54,14 +59,20 @@ def rebuild(archive):
                 verify_materialized(case, args, actual, digests)
             except ValueError:
                 return dict(failure="input_mismatch", scenario=name)
-            config = dict(settings, case=validation_case(plan, case), kernel=kernel)
-            check, _ = prepare(base, candidate, args, config, fingerprint([spec, digests]))
+            if spec:
+                config = dict(settings, case=validation_case(plan, case), kernel=kernel)
+                check, _ = prepare(base, candidate, args, config, fingerprint([spec, digests]))
+            else:
+                check = check_candidate(base, candidate, args, settings)
             if not check["passed"]:
                 return dict(failure="validation", scenario=name, kind=check["kind"],
                             **{k: check[k] for k in ("stage", "error_type", "winerror") if k in check})
-            if not rebuilt_binary_matches(summary, name, check):
+            if spec and not rebuilt_binary_matches(summary, name, check):
                 return dict(failure="execution", kind="binary_mismatch", scenario=name)
             results[name] = check
+        if not spec:
+            return dict(run_id=proof["run_id"], deployment=summary["selected"], compilation="not_required",
+                        checks=results)
         process = launch(folder, spec["entry"], settings, plan=plan, kernel=kernel, digest=spec["source_sha256"],
                          binaries=spec.get("binaries"))
         if "failure" in process:
@@ -162,12 +173,14 @@ def verify_rebuild(result, summary, plan):
     from kernelagent.runtime.inductor import validate_preparation
     from kernelagent.runtime.trials import verify_check
 
-    if set(result) != {"run_id", "deployment", "checks", "fresh_process"}:
+    compiled = "deployment" in summary
+    if set(result) != {"run_id", "deployment", "checks", "fresh_process" if compiled else "compilation"}:
         raise ValueError("unexpected rebuild fields")
-    spec = summary["deployment"]
+    if not compiled and result["compilation"] != "not_required":
+        raise ValueError("invalid native execution status")
     settings = summary["inputs"]
     cases = [*settings["scenarios"], settings["final"]]
-    if (not summary["recommended"] or result["run_id"] != plan["run_id"] or result["deployment"] != spec["candidate_id"]
+    if (not summary["recommended"] or result["run_id"] != plan["run_id"] or result["deployment"] != summary["selected"]
             or not isinstance(result["checks"], dict)
             or set(result["checks"]) != set(plan["input_digests"]) or set(result["checks"]) != {c["name"] for c in cases}):
         raise ValueError("rebuild identity differs")
@@ -176,11 +189,15 @@ def verify_rebuild(result, summary, plan):
         check = result["checks"][name]
         if check["passed"] is not True:
             raise ValueError("failed rebuild")
-        validate_preparation(check, fingerprint([spec, plan["input_digests"][name]]), case=validation_case(plan, case),
-                             kernel=symbol(spec["candidate_id"]))
         verify_check(case, check, settings)
-        if not rebuilt_binary_matches(summary, name, check):
-            raise ValueError("rebuilt Triton binary differs")
+        if compiled:
+            spec = summary["deployment"]
+            validate_preparation(check, fingerprint([spec, plan["input_digests"][name]]), case=validation_case(plan, case),
+                                 kernel=symbol(spec["candidate_id"]))
+            if result["deployment"] != spec["candidate_id"] or not rebuilt_binary_matches(summary, name, check):
+                raise ValueError("rebuilt deployment differs")
+    if not compiled:
+        return
     fresh = result["fresh_process"]
     if "failure" in fresh["observed"] or fresh != assessment(fresh["observed"], spec, plan["input_digests"]):
         raise ValueError("invalid rebuild deployment")

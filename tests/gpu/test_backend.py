@@ -111,6 +111,44 @@ class BackendTests(unittest.TestCase):
                     self.assertEqual((check["stage"], check["kind"]), ("compile", kind))
                     self.assertEqual(engine.failure_outcome(kind), "environment_unavailable")
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @isolated_profile
+    def test_visible_regions_and_repeated_calls(self):
+        from kernelagent.analysis import regions
+        from kernelagent.analysis.attribution import profile_regions
+        from kernelagent.runtime.inputs import profile_entry, load_entry
+
+        x = torch.randn(64, 64, device="cuda")
+        activation = torch.nn.Sigmoid()
+        report = profile_regions(lambda: (activation(x), activation(x[:7])), {"act": activation})
+        self.assertEqual(len(report["regions"]["act"]["variants"]), 2)
+        self.assertIsNone(report["regions"]["act"]["share"])
+        source = Path("examples/source/gated_projection.py").read_text()
+        for code in (source, source.replace("mixed", "z")):
+            spec, body = regions.parse(code)
+            fn = load_entry(code, "example.py", spec["entry"])()
+            args = (x, x.clone(), x.clone(), x.clone())
+            profile = profile_entry(fn, "example.py", args, graph=True)
+            rows = regions.analyze(spec, body, profile)
+            self.assertEqual(sum("strategy" in r for r in rows), 2)
+            for row in rows:
+                if "strategy" not in row:
+                    continue
+                _, fragment = regions.extract(body, row)
+                patched = regions.splice(code, row, fragment)
+                other = load_entry(patched, "changed.py", spec["entry"])()
+                for values in (args, tuple(torch.randn_like(x) for _ in args)):
+                    torch.testing.assert_close(fn(*values), other(*values))
+        for expr in ("if x.any(): return x", "x.add_(1)", "y = F.relu(x, True)", "return x, x"):
+            with self.assertRaises(ValueError):
+                regions.parse(f"def f(x):\n    {expr}\n    return x")
+        code = "def f(x,w):\n    a=x.sigmoid()\n    b=a*x\n    y=b@w\n    return y+a"
+        spec, body = regions.parse(code)
+        profile = profile_entry(load_entry(code, "f", "f"), "f", (x,x.clone()), graph=True)
+        rows = regions.analyze(spec, body, profile)
+        self.assertTrue(any("escaping" in r.get("skip","") for r in rows))
+        self.assertFalse(any("strategy" in r for r in rows))
+
     def test_probe_protocol(self):
         env = dict(cuda=True, compile_api=True, backends=["inductor"], triton={"triton": "test"})
         x = torch.randn(8)

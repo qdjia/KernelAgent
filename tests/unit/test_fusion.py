@@ -22,6 +22,58 @@ from kernelagent.runtime import inductor as engine
 from kernelagent.runtime.trials import calibrate_timing, verify_pair_record
 
 
+class DecisionTests(unittest.TestCase):
+    def test_forecast_uses_completed_public_steps(self):
+        plan = dict(contract=22, limits=dict(max_candidates=2, pairs_per_candidate=18),
+                    compiler=dict(expected_calls=1000), agent={})
+        previous = dict(measurements=dict(visible=dict(pairs=[dict(gpu_wall_ms=750)]), selection=None),
+                        correctness=dict(visible={"execution": {"elapsed_ms": 50}}))
+        decisions = [dict(audit=dict(status="validated", elapsed_ms=900))]
+        estimate = hypotheses.cost_forecast(plan, [{}], decisions, [previous], 18)
+        self.assertEqual((estimate["request_ms"], estimate["remaining_experiment_ms"]), (900, 800))
+        self.assertEqual(hypotheses.cost_skip([{}, {}], estimate), "local_trial_cheaper")
+        self.assertEqual(hypotheses.cost_forecast(plan, [{}], decisions, [previous], 9)["remaining_experiment_ms"], 0)
+
+    def test_candidate_drift_and_global_veto(self):
+        from kernelagent.agent.search import podium
+
+        def trial(name, ratio, baseline=1, role=None):
+            issues = [dict(kind="batch", source=[role])] if role else []
+            quality = dict(status="unstable" if issues else "stable", issues=issues)
+            return dict(candidate_id=name, score=ratio, outcome="measurement_unstable" if issues else "passed",
+                        measurements=dict(visible=dict(baseline_ms=baseline, quality=quality, pairs=[])))
+
+        a, b = trial("a", 2), trial("b", 3)
+        bad = trial("c", None, role="candidate")
+        self.assertEqual(podium([a, bad]), [])
+        catalog = dict(eligible=[dict(id="c"), dict(id="a")])
+        limits = dict(pair_budget=18, max_candidates=2, pairs_per_candidate=9)
+        self.assertEqual(next_turn(catalog, [bad], limits, False, isolate=True)[0], [dict(id="a")])
+        drift = trial("c", None, role="baseline")
+        self.assertEqual(next_turn(catalog, [drift], limits, False, isolate=True)[3], "measurement_unstable")
+        for rows, order in (([a], [a]), ([a, bad], [a]), ([bad, a], [a]), ([bad], []),
+                            ([a, b], [b, a]), ([a, trial("b", None, role="baseline")], []),
+                            ([a, trial("b", 3, baseline=1.6)], [])):
+            with self.subTest(rows=rows):
+                self.assertEqual(podium(json.loads(json.dumps(rows)), independent=True), order)
+
+    def test_native_rebuild_requires_independent_evidence(self):
+        from kernelagent.runtime.deployment import verify_rebuild
+
+        check = dict(passed=True, max_abs_error=0, atol=.0001, rtol=.001)
+        cases = [dict(name=k) for k in ("visible", "selection", "final")]
+        plan = dict(run_id="a", input_digests={c["name"]: [] for c in cases})
+        summary = dict(recommended=True, selected="native", inputs=dict(scenarios=cases[:2], final=cases[2],
+                                                                      atol=.0001, rtol=.001))
+        result = dict(run_id="a", deployment="native", compilation="not_required",
+                      checks=dict.fromkeys(plan["input_digests"], check))
+        verify_rebuild(result, summary, plan)
+        for change in (dict(compilation="compiled"), dict(checks={"visible": check}), dict(deployment="other")):
+            with self.assertRaises(ValueError):
+                verify_rebuild(result | change, summary, plan)
+
+
+
 class PlanningTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

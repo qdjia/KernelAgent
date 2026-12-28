@@ -236,31 +236,53 @@ uv run --no-sync kernelagent optimize verify "results/$id.zip"
 
 融合生成器使用完整的 Visible Graph V2 和实测 GPU 活动。对单一入口、同形状连续 CUDA FP16/FP32 张量、单一新张量返回值，按依赖顺序生成加减乘除、取负、绝对值、ReLU、sigmoid、SiLU、exp 和显式精度转换的组合。用 FP32 算术，每个半精度节点结果舍入回 FP16，禁止乘加收缩。初始每块 256 个元素，尾块掩码，按调用时形状分配输出。纯逐元素程序要求等形。动态分支、随机或原地操作、非连续输入和矩阵运算不在生成范围内。
 
+### 从整段入口发现可尝试的区域
+
+```powershell
+$src = 'examples/source/gated_projection.py'
+uv run --no-sync kernelagent optimize discover $src
+uv run --no-sync kernelagent optimize discover $src --run results/gates
+uv run --no-sync kernelagent optimize verify results/gates
+```
+
+不带 `--run` 只解析源码。执行时只提交可信文件，使用子进程与本地 GPU，最长 900 秒。支持独立的直线函数或无状态 `nn.Module.forward`，权重作为显式张量参数。默认按约束生成三个独立场景，亦可用 `--constraints` 或 `--inputs` 提供现有三场景规格。真实输入回放与合成数据要分开解释。
+
+先按 Visible 关联 GPU 活动排序，再排除矩阵库调用、共享逃逸、未证明的别名和无法降低为逐元素或末轴归约的区域。保留一个单输出连续区域，按完整语句切分，优先尝试活动时间最长的合法区域。活动耗时不能直接当作可节省的延迟。区域搜索使用 auto、两候选、两编译预算、每种输入预期调用 10 万次。局部及整段分别做 A/A 和交替 A/B。只有局部通过、完整入口也通过且独立 Final 校验成功，才能推荐接回。局部噪声内的 Triton 可做诊断性接回，始终不推荐。暂不导出 Inductor 可调用对象的源码替换。
+
+`local.zip` 只证明区域结论。完整目录中的 `region.json`、原始配对、`experiment.py` 和 `experiment.diff`（发生接回时生成）支持独立复算。以整段的 `recommended` 为准，原文件始终不变。相同命令与目录复用检查点。对动态控制流、原地操作、复杂多输出、隐式实例状态，请先提取纯函数。另一个归约样例见 [centered_projection.py](examples/source/centered_projection.py)。
+
+真实 SmolLM2 对照复用下方的本地权重。命令 `uv run --no-sync python -m benchmarks.discover_mlp results/real-mlp --assets results/model-assets/smol` 在三条请求上核对 MLP 适配与官方输出。用独立目录加 `--branch` 包含注意力后归一化和残差。省略 `--assets` 离线复核，不执行被测代码。
+
 ### 真实模型上的路线选择
 
 `--backend auto` 使用同一张 Visible 行归约图匹配稳定 Softmax 和 RMSNorm 的 FP32 计算核心。保留前后缩放、偏置、舍入和权重乘法，整段参与计时。匹配要求连续矩阵、末轴保维归约和相同的数据依赖。未证明等价的表达式不增加 Native 路线。编译失败、数值失败或不稳定时可在剩余预算内比较其他合法路线。不稳定数据不能支持推荐。
 
 三条独立自然语言请求分别作为 Visible、Selection、Final。在 Transformers 4.57.6、SDPA 下采集 SmolLM2-135M-Instruct 第 6 层（从零开始）的 FP32 和 FP16 Prefill 与首个缓存 Decode。只用 Visible 的 FP32 区域占比在支持独立回放的归一化位置中排序。模块钩子的 CUDA Events 与 Kineto 单独采集，嵌套区域不可相加。区域占比仅估算其他开销不变时能消除的延迟上限。
 
-契约 21 对照 Local、Planner、Feedback、Cost-aware。每任务最多两个候选、两次编译、36 对测量。Prefill 和 Decode 分别按每种输入 1,000 和 100,000 次调用判断部署成本。Cost-aware 用历史每请求 3.88 秒、每次剩余实验 2.2 秒作调度估计。仅有一个路线、短期复用不足或本地验证预计更便宜时跳过模型。估计不参与推荐。全组模型最多 20 次决策，另有每个联网任务一次 502 或超时重试，共至多 32 次请求。
+契约 22 对照 Local、Feedback、Cost-aware。每任务最多两个候选、两次编译、36 对测量。Prefill 和 Decode 分别按每种输入 1,000 和 100,000 次调用判断部署成本。冷启动先验为每请求 3.88 秒、每次实验 2.2 秒，随后使用本任务有效调用和已完成 Visible 准备与配对的中位成本，受剩余预算限制。估计只用于调度。每个联网任务最多两次请求，不重试。候选独有的不稳定不能取消已预留的 Selection 确认。基线漂移、缺少稳定性证据、直接复测失败仍能否决推荐。契约 21 及以前的归档按原规则复算。
 
 在项目根目录使用上面的 Windows 编译环境和本地固定权重。实测用独立 PowerShell 会话固定在本机逻辑处理器 6，其他机器应先确认可用核心。此设置仅影响该会话及子进程。没有模型授权时，用独立新目录将下列两行联网命令换成 `uv run --no-sync python -m benchmarks.evaluate_agent $r --real --local`。
 
 ```powershell
 $assets = 'results/model-assets/smol'
 $r = 'results/new-real'
-(Get-Process -Id $PID).ProcessorAffinity = [intptr]0x40
+$process = Get-Process -Id $PID
+$originalMask = $process.ProcessorAffinity
+$process.ProcessorAffinity = [intptr]0x40
 uv run --no-sync python -m benchmarks.real_workload $r --capture $assets
 # 以下两行授权调用 .env 的模型，首个任务计入全组
 uv run --no-sync --env-file .env python -m benchmarks.evaluate_agent $r --real --first
 uv run --no-sync --env-file .env python -m benchmarks.evaluate_agent $r --real --live
+$process.ProcessorAffinity = $originalMask
 uv run --no-sync python -m benchmarks.real_workload $r --assets $assets
 # 以下只复算，不需要权重、GPU 或 API
 uv run --no-sync python -m benchmarks.evaluate_agent $r --real --replay --brief
 uv run --no-sync python -m benchmarks.real_workload $r
 ```
 
-`suite.json` 绑定采集摘要、模型和轮换顺序。ZIP 保存决策、源码、配对和裁决。用 `kernelagent optimize verify <ZIP>` 核验，通过后可从推荐包提取根目录 `candidate.py`，编译推荐可用 `kernelagent optimize rebuild <ZIP>` 复查。保留原实现按 1× 统计，推荐取较慢场景的配对加速比。部署和搜索回收期按各形状等量调用，短横线表示没有相应估计。搜索时间已包含请求、准备和配对，不要再次相加。去掉 `--brief` 查看逐任务审计。
+附加的控制变量实验用 `uv run --no-sync --env-file .env python -m benchmarks.evaluate_agent $r --real --fixed --live` 显式授权，对 Local 前两个公开候选逐步揭示 Visible 证据。换成 `--fixed --replay` 可离线核对。两批最多共 32 次请求。覆盖已验证胜者仅表示路径包含它。模型级单核对照须在单核进程中给 `benchmarks.real_workload` 加 `--pinned`，复算也用同一选项。显存为配对期间进程的峰值已分配量，包含常驻权重和校验张量。
+
+`suite.json` 绑定采集摘要、模型和轮换顺序。ZIP 保存决策、源码、配对和裁决。用 `kernelagent optimize verify <ZIP>` 核验，通过后可从推荐包提取根目录 `candidate.py`，Native 和编译推荐可用 `kernelagent optimize rebuild <ZIP>` 复查。保留原实现按 1× 统计，推荐取较慢场景的配对加速比。部署和搜索回收期按各形状等量调用，短横线表示没有相应估计。搜索时间已包含请求、准备和配对，不要再次相加。去掉 `--brief` 查看逐任务审计。
 
 对照输出依次为负载、路线、基线与候选延迟中位数、A/A 门槛（µs）、逐对加速比中位数、质量及判定。算子是每块 16 次的稳态均摊时间。FP32 模型对照优先使用 Local 选中实现，其次按预先冻结的组序使用首个获推荐的实现。若均未推荐，只能进行标注为诊断的实验。用临时替换核对命中与回退、logits 容差极值、三个 greedy token 及恢复后的输出。另测较长的 Selection 请求和同层双位置替换，两处各用自身权重。单步 Decode 在计时外重建 KV cache。该阶段结果不代表生成吞吐，不能改变算子裁决。旧契约 19/20 缺少命中与误差见证，只作历史诊断。捕获和实验文件含真实激活及层权重，请留在本地。
 
@@ -320,7 +342,7 @@ uv run --no-sync python -m benchmarks.evaluate_triton results/triton-audit --aud
 
 ### 按 Visible 证据修订一次 Triton 配置
 
-沿用上面的编译环境和 `boost.py`。普通任务默认本地执行。CLI 与工作台新建的 triton 和 auto 任务统一使用契约 21，省略 `--kernel-search` 等同于 `single`。以下 BLOCK 修订仅适用于逐元素程序，行归约始终按宽度调度。仅 triton 支持另选计时预校准。旧任务按原计划恢复和复算。新任务记录当前进程复用的准备、调用和验证阶段，即使总搜索时间未知，仍核对当前进程新增的串行开销。
+沿用上面的编译环境和 `boost.py`。普通任务默认本地执行。CLI 与工作台新建的 triton 和 auto 任务统一使用契约 22，省略 `--kernel-search` 等同于 `single`。以下 BLOCK 修订仅适用于逐元素程序，行归约始终按宽度调度。仅 triton 支持另选计时预校准。旧任务按原计划恢复和复算。新任务记录当前进程复用的准备、调用和验证阶段，即使总搜索时间未知，仍核对当前进程新增的串行开销。
 
 ```powershell
 $job = uv run --no-sync kernelagent optimize start "$env:TEMP/boost.py" --backend triton --kernel-search feedback --expected-calls 100000 | ConvertFrom-Json

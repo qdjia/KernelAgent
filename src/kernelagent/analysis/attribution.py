@@ -16,20 +16,22 @@ def profile_regions(operation, sites, *, inputs=(), repeats=5):
     import torch
 
     timings = {key: [] for key in sites} or {"entry": []}
+    signatures = {key: [] for key in timings}
     metadata = {}
     tracing = False
     active = {}
 
     def begin(key, fn, args, kwargs):
+        signature = tuple((tuple(x.shape), str(x.dtype)) for x in (*args, *kwargs.values())
+                          if isinstance(x, torch.Tensor))
         if tracing:
             ctx = torch.profiler.record_function(key)
             ctx.__enter__()
             active[key] = ctx
             code = inspect.unwrap(fn).__code__
-            metadata[key] = dict(source=fn.__module__, line=code.co_firstlineno,
-                                 inputs=[dict(shape=list(x.shape), dtype=str(x.dtype)) for x in (*args, *kwargs.values())
-                                         if isinstance(x, torch.Tensor)])
+            metadata.setdefault(key, dict(source=fn.__module__, line=code.co_firstlineno, trace=[]))["trace"].append(signature)
         else:
+            signatures[key].append(signature)
             events = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
             timings[key].append(events)
             events[0].record()
@@ -75,7 +77,19 @@ def profile_regions(operation, sites, *, inputs=(), repeats=5):
         samples = [a.elapsed_time(b)*1000 for a,b in timings[key]]
         if not samples:
             continue
-        rows[key] = dict(**metadata[key], calls=scope["calls"], cpu_us=scope["cpu_us"],
+        details = metadata[key]
+        trace = details.pop("trace")
+        consistent = signatures[key] == trace * repeats
+        variants = {}
+        for sig, sample in zip(signatures[key], samples, strict=True):
+            variants.setdefault(sig, []).append(sample)
+        layouts = [dict(inputs=[dict(shape=list(shape), dtype=dtype) for shape, dtype in sig],
+                        event_us=times, per_call_us=median(times)) for sig, times in variants.items()]
+        if len(layouts) == 1 and consistent:
+            details["inputs"] = layouts[0]["inputs"]
+        else:
+            details.update(variants=layouts, trace_matches=consistent)
+        rows[key] = dict(**details, calls=scope["calls"], cpu_us=scope["cpu_us"],
                          kernels=scope["kernel_count"], activity_us=scope["cuda_us"],
                          operations=sorted({e["name"][:100] for e in events if e["kind"] == "kernel"})[:5],
                          event_us=samples, per_call_us=median(samples))
@@ -87,8 +101,7 @@ def profile_regions(operation, sites, *, inputs=(), repeats=5):
     total = rows[parent]["per_call_us"] * rows[parent]["calls"]
     for key, row in rows.items():
         scope = scopes[key]
-        linked = scope["activity_ids"] and set(scope["activity_ids"]) <= set(region)
+        linked = "variants" not in row and scope["activity_ids"] and set(scope["activity_ids"]) <= set(region)
         share = row["per_call_us"] * row["calls"]/total if total and linked and not limitation else None
         row["share"] = share if share and share <= 1 and len(row["event_us"]) == repeats*row["calls"] else None
     return dict(parent=parent, regions=rows, trace_ms=trace_ms, limitation=limitation)
-

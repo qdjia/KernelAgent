@@ -8,7 +8,7 @@ from pathlib import Path
 from uuid import uuid4
 from kernelagent.agent.model_api import model_settings
 from kernelagent.benchmarking.compare import compare
-from kernelagent.benchmarking.experiment import save_result
+from kernelagent.benchmarking.experiment import load_object, save_result
 from kernelagent.benchmarking.workflow import bench, write_report
 from kernelagent.cli.arguments import SOURCE_CAPTURES, parser
 
@@ -135,13 +135,21 @@ def main() -> int:
             case "optimize":
                 from kernelagent.workbench.service import Workbench
 
-                if args.optimize_command == "preview":
+                if args.optimize_command == "discover":
+                    from kernelagent.analysis.regions import parse
+                    source = args.source.read_text("utf-8-sig")
+                    payload, _ = parse(source, args.entry)
+                    if args.run:
+                        request = dict(source=source, entry=args.entry, constraints=args.constraints,
+                                       settings=load_object(args.inputs) if args.inputs else None)
+                        return subprocess.run([sys.executable, "-m", "kernelagent.studies.discovery", str(args.run)],
+                                              input=json.dumps(request).encode(), timeout=900).returncode
+                elif args.optimize_command == "preview":
                     from kernelagent.analysis.inference import preview_inputs
 
                     payload = preview_inputs(args.source.read_bytes().decode("utf-8-sig"),args.entry,args.constraints)
                 elif args.optimize_command == "graph":
                     from io import BytesIO
-                    from kernelagent.benchmarking.experiment import load_object
                     from kernelagent.analysis.graph_report import graph_lines, graph_report
                     from kernelagent.evidence.verify import open_source_evidence
                     from kernelagent.evidence.archive import export_source_zip
@@ -173,8 +181,12 @@ def main() -> int:
                 elif args.optimize_command == "verify":
                     from kernelagent.evidence.verify import open_source_evidence
 
-                    with open_source_evidence(args.bundle) as (_, payload):
-                        pass
+                    if (args.bundle/"region.json").is_file():
+                        from kernelagent.studies.discovery import verify
+                        payload = verify(args.bundle)
+                    else:
+                        with open_source_evidence(args.bundle) as (_, payload):
+                            pass
                 elif args.optimize_command == "summarize":
                     from kernelagent.studies.calibration import summarize_runs
 
@@ -256,6 +268,6 @@ def main() -> int:
                 if args.optimize_command == "rebuild" and "failure" in payload:
                     return 1
         return 0
-    except (ImportError, OSError, RuntimeError, ValueError, SyntaxError, MemoryError, sqlite3.Error, subprocess.CalledProcessError) as error:
+    except (ImportError, OSError, RuntimeError, ValueError, SyntaxError, MemoryError, sqlite3.Error, subprocess.SubprocessError) as error:
         print(f"kernelagent: {error}", file=sys.stderr)
         return 1
