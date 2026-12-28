@@ -220,10 +220,17 @@ def decide(directory, stage, closed, plan, settings, journal, backend, payload, 
     record, _ = stage(directory / f"check-agent-{turn}.json", fingerprint([plan["run_id"], turn, digest]),
                       ask, closed=closed)
     audit = record["audit"]
+    output = checked_output(audit, digest, turn, config["model"])
+    default = next(iter(payload["actions"]))
+    selected = validate(output, payload)["action"] if output is not None else default
+    return dict(audit=audit, default=default, selected=selected)
+
+
+def checked_output(audit, digest, turn, model):
     usage = audit["usage"]
     interrupted = audit.get("reason") == "interrupted_call"
     if (audit["request_sha256"] != digest or audit["role"] != "planner" or audit["turn"] != turn
-            or type(audit["turn"]) is not int or audit["model"] != config["model"] or not audit["source"]
+            or type(audit["turn"]) is not int or audit["model"] != model or not audit["source"]
             or type(audit["attempted"]) is not bool or type(audit["returned"]) is not bool
             or audit["returned"] and not audit["attempted"] or usage and not audit["returned"]
             or interrupted and (not audit["attempted"] or audit["elapsed_ms"] is not None)
@@ -231,12 +238,10 @@ def decide(directory, stage, closed, plan, settings, journal, backend, payload, 
             or not isinstance(usage, dict) or set(usage) - {"prompt_tokens", "completion_tokens", "total_tokens"}
             or any(type(v) is not int or v < 0 for v in usage.values())):
         raise ValueError("invalid model call evidence")
-    default = next(iter(payload["actions"]))
     if audit["status"] == "validated" and audit["returned"] and "reason" not in audit:
-        selected = validate(audit["output"], payload)["action"]
+        return audit["output"]
     elif (audit["status"] == "fallback" and audit.get("reason") and "output" not in audit
           and audit["returned"] == (audit["reason"] in ("invalid_output", "invalid_facts"))):
-        selected = default
+        return None
     else:
         raise ValueError("invalid decision status")
-    return dict(audit=audit, default=default, selected=selected)

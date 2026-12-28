@@ -14,7 +14,7 @@ from kernelagent.benchmarking.pair import fingerprint
 from kernelagent.optimization import fusion, reduction
 from kernelagent.optimization.native import native_candidate
 from kernelagent.runtime.inputs import MAX_WITNESSES, witness_indices
-from kernelagent.runtime.triton import Direct, launch_block, row_anchor, symbol
+from kernelagent.runtime.triton import Direct, launch_block, row_anchor, symbol, warps
 
 POLICY_VERSION = 17
 CONFIG = dict(backend="inductor", mode="default", fullgraph=True, dynamic=False)
@@ -265,6 +265,7 @@ def validate_preparation(check, identity, *, case=None, legacy=False, kernel=Non
     block = launch_block(kernel) if kernel else None
     if kernel and (anchor := row_anchor(kernel)) is not None and (check["passed"] or "binary" in record):
         schedule = reduction.schedule(case["args"][anchor]["shape"])
+        schedule["num_warps"] = warps(kernel)
         if any(type(record.get(k)) is not int or record[k] != v for k, v in schedule.items()):
             raise ValueError("Triton row schedule differs from input")
         block = schedule["block"]

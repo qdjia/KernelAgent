@@ -138,11 +138,14 @@ def main() -> int:
                 if args.optimize_command == "discover":
                     from kernelagent.analysis.regions import parse
                     source = args.source.read_text("utf-8-sig")
-                    payload, _ = parse(source, args.entry)
+                    payload, _, _, payload_lines = parse(source, args.entry, normalize=True)
+                    payload["source_lines"] = payload_lines
                     if args.run:
                         request = dict(source=source, entry=args.entry, constraints=args.constraints,
-                                       settings=load_object(args.inputs) if args.inputs else None)
-                        return subprocess.run([sys.executable, "-m", "kernelagent.studies.discovery", str(args.run)],
+                                       settings=load_object(args.inputs) if args.inputs else None,
+                                       agent=args.agent, limit=args.limit, pair_budget=args.pair_budget,
+                                       expected_calls=args.expected_calls)
+                        return subprocess.run([sys.executable, "-m", "kernelagent.agent.discovery", str(args.run)],
                                               input=json.dumps(request).encode(), timeout=900).returncode
                 elif args.optimize_command == "preview":
                     from kernelagent.analysis.inference import preview_inputs
@@ -173,7 +176,11 @@ def main() -> int:
                     probe = args.optimize_command == "probe"
                     try:
                         with execution_lock(Path.home() / ".kernelagent/gpu-benchmark.lock"):
-                            payload = isolated(args.optimize_command, {} if probe else {"archive": str(args.archive.resolve())})
+                            if not probe and (args.archive/"region.json").is_file():
+                                from kernelagent.agent.discovery import rebuild
+                                payload = rebuild(args.archive)
+                            else:
+                                payload = isolated(args.optimize_command, {} if probe else {"archive": str(args.archive.resolve())})
                     except (RuntimeError, OSError) as error:
                         payload = {"failure": "gpu_busy" if isinstance(error.__cause__, OSError) else "worker_start"}
                     if probe and "failure" in payload:
@@ -182,7 +189,7 @@ def main() -> int:
                     from kernelagent.evidence.verify import open_source_evidence
 
                     if (args.bundle/"region.json").is_file():
-                        from kernelagent.studies.discovery import verify
+                        from kernelagent.agent.discovery import verify
                         payload = verify(args.bundle)
                     else:
                         with open_source_evidence(args.bundle) as (_, payload):

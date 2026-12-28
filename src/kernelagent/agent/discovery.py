@@ -1,0 +1,328 @@
+"""Budgeted search on public program regions. Only the frozen shortlist sees Selection."""
+import json
+import sys
+from pathlib import Path
+from time import perf_counter
+
+from kernelagent.agent.decision import call_metrics
+from kernelagent.agent.model_api import model_settings
+from kernelagent.agent.regions import choose
+from kernelagent.agent.search import baseline_drift
+from kernelagent.analysis import regions
+from kernelagent.analysis.graph import valid_time
+from kernelagent.benchmarking.pair import execution_lock, fingerprint
+from kernelagent.capture.attention_input import pack_tensor
+from kernelagent.optimization.regions import implementation, opportunities, splice
+from kernelagent.runtime import inductor, program
+from kernelagent.runtime.inputs import (inputs_for, load_entry, profile_entry, validate_inputs, witness_plan)
+from kernelagent.runtime.intake import specification
+from kernelagent.runtime.trials import cached, check_candidate, freeze_text, label_profile, read_checkpoint, sysinfo
+
+TIMING = dict(warmup=128, samples=21, block_size=16, rounds=3, rtol=.001, atol=.0001)
+SCENES = ("visible", "selection", "final")
+
+
+def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000):
+    import torch
+
+    spec, body, normalized, _ = regions.parse(source, entry, normalize=True)
+    lifted = regions.function(spec["names"], body)
+    with torch.no_grad(), execution_lock(Path.home()/".kernelagent/gpu-benchmark.lock"):
+        if captured is None:
+            if settings is None:
+                scenes, _ = specification(lifted, "op", constraints or {}, 64 << 20, None, 71)
+                settings = dict(TIMING, **scenes)
+            settings = validate_inputs(settings, lifted, "op")
+            if "final" not in settings:
+                raise ValueError("provide visible, selection and final")
+            captured = [inputs_for(c)[0] for c in (*settings["scenarios"], settings["final"])]
+            origin = settings
+        timing = {k: settings[k] for k in TIMING} if settings else TIMING
+        inputs = dict(zip(SCENES, captured, strict=True))
+        metadata = {k:program.metadata(v) for k,v in inputs.items()}
+        if len({fingerprint(v) for v in metadata.values()}) != 3:
+            raise ValueError("independent samples required")
+        unit = 3*timing["rounds"]
+        plan = dict(version=2, source=source, entry=spec["entry"], runtime=sysinfo(), timing=timing,
+                    environment=inductor.environment(), inputs=metadata, origin=origin, agent=agent,
+                    expected_calls=expected_calls, compiler=dict(expected_calls=expected_calls), contract=22,
+                    model=model_settings("planner")["planner_model"] if agent != "local" else None,
+                    limit=limit, budget=pair_budget if pair_budget is not None else unit*(4*limit+2))
+        if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
+            raise ValueError(f"expected 1..3 candidates, positive horizon and at least {unit} pairs")
+        if agent != "local" and not plan["model"]:
+            raise ValueError("provide the authorized planner using uv run --env-file .env")
+        if fingerprint(cached(root/"plan.json", fingerprint(plan), lambda: plan)[0]) != fingerprint(plan):
+            raise ValueError("stored plan differs")
+        freeze_text(root/"original.py", source)
+        freeze_text(root/"normalized.py", normalized)
+        if (root/"region.json").exists():
+            return verify(root)
+        baseline = program.entry(root/"original.py", spec)
+        target = program.entry(root/"normalized.py", spec)
+
+        def trace():
+            if reference:
+                prior = read_checkpoint(reference/"plan.json")
+                if fingerprint(dict(prior, agent=agent, model=plan["model"])) != fingerprint(plan):
+                    raise ValueError("shared Visible experiment conditions differ")
+                return read_checkpoint(reference/"profile.json", fingerprint(prior))
+            check = check_candidate(baseline, target, inputs["visible"], dict(timing, rtol=0, atol=0))
+            if not check["passed"]:
+                raise ValueError(f"normalization failed: {check}")
+            return label_profile(profile_entry(target, root/"normalized.py", inputs["visible"], graph=True),
+                                 normalized.splitlines(), "visible")
+
+        profile = cached(root/"profile.json", fingerprint(plan), trace)[0]
+        resumed = any(root.glob("*/local")) or (root/"calls.db").exists()
+        started = perf_counter()
+        result = search(root, plan, profile, spec, (baseline, inputs))
+        result["elapsed_ms"] = None if resumed else (perf_counter()-started)*1000
+        cached(root/"region.json", fingerprint(result), lambda: result)
+    return verify(root)
+
+
+def boundary(root, cut, inputs, context):
+    """Seal actual prefix identities and independent alternate samples, without storing activations."""
+    path = root/(cut["row"]["id"]+".json")
+    values = {}
+    if inputs:
+        prefix = load_entry(cut["prefix"], "<prefix>", "op")
+        values = {name:prefix(*xs) for name,xs in inputs.items()}
+
+    def freeze():
+        cases = [dict(name=k, seed=71+i, args=program.metadata(xs)) for i,(k,xs) in enumerate(values.items())]
+        digests = {c["name"]:[a["digest"] for a in c["args"]] for c in cases}
+        if len({tuple(d) for d in digests.values()}) != 3:
+            raise ValueError("cut would reuse a held-out sample")
+        packed = [dict(c, args=[dict(a, data=pack_tensor(x)["data"]) for a,x in zip(c["args"],xs,strict=True)])
+                  for c,xs in zip(cases,values.values(),strict=True)]
+        witnesses = witness_plan(dict(scenarios=packed[:2], final=packed[-1]), digests)
+        return [dict(c, witnesses=witnesses[c["name"]]) for c in cases]
+
+    cases = cached(path, context, freeze)[0] if inputs else read_checkpoint(path, context)
+    digests = {c["name"]:[a["digest"] for a in c["args"]] for c in cases}
+    if inputs and any(program.metadata(values[c["name"]]) != c["args"] for c in cases):
+        raise ValueError("region boundary changed")
+    witness_plan(dict(scenarios=cases[:2], final=cases[-1]), digests,
+                 sealed={c["name"]:c["witnesses"] for c in cases})
+    return {c["name"]:c for c in cases}, values
+
+
+def evidence(result):
+    public = {k:result[k] for k in ("outcome", "gpu_ms", "pairs")}
+    check = result["check"]
+    public.update({k:check[k] for k in ("passed", "kind", "max_abs_error") if k in check})
+    if "execution" in check:
+        public.update({k:check["execution"][k] for k in ("kernels", "elapsed_ms", "actual")})
+    if "stats" in result:
+        public.update({k:result["stats"][k] for k in ("baseline_ms","candidate_ms","speedup","threshold_ms")})
+    return public
+
+
+def independent(a, b, graph):
+    """No overlap or transitive dependency in either direction."""
+    left, right = set(a["nodes"]), set(b["nodes"])
+    if left & right:
+        return False
+    owners = {}
+    for node in graph["nodes"]:
+        parents = set().union(*(owners.get(x, set()) for x in regions.references(node["arguments"])))
+        key = node["id"]
+        if key in left and parents & right or key in right and parents & left:
+            return False
+        for out in node["outputs"]:
+            owners[out] = parents | {key}
+    return True
+
+
+def search(root, plan, profile, spec, live=None):
+    rows, cuts, text = opportunities(plan, profile)
+    baseline, inputs = live or (None, None)
+    replay = not live
+    context = fingerprint([plan, profile])
+    unit = plan["timing"]["rounds"]*3
+    remaining = plan["budget"]
+    calls, history, trials = [], [], []
+    boundaries, drift, patches = {}, {}, {}
+    blocked = False
+
+    def test(t, phase, scene):
+        nonlocal remaining, blocked
+        folder = root/t["id"]/phase
+        folder_id = dict(candidate_id=t["id"], phase=phase, context=context)
+        current = None
+        compiled, kernel = False, None
+        scope = phase
+        if phase == "local":
+            action = t["action"]
+            key = action["id"]
+            cut = cuts[key]
+            scope = key
+            code, kernel = implementation(cut, action)
+            compiled = action["route"] in ("inductor", "triton", "launch")
+            program.artifact(folder/"candidate.py", code, replay)
+            source = cut["fact"]["expression"]
+            if key not in boundaries:
+                boundaries[key] = boundary(root, cut, inputs, fingerprint([context, key]))
+            cases, values = boundaries[key]
+            case = cases[scene]
+            if live:
+                current = (load_entry(source, "<cut>", "op"),
+                           load_entry(code, folder/"candidate.py", "op", kernel=kernel), values[scene])
+        else:
+            case = dict(args=plan["inputs"][scene])
+            if live:
+                current = (baseline, program.entry(root/t["id"]/"experiment.py", spec), inputs[scene])
+        result, measurements = program.compare(folder, scene, plan, dict(folder_id, inputs=fingerprint(case)),
+                                               case, current, kernel=kernel, compiled=compiled)
+        t[phase][scene] = result
+        remaining -= result["pairs"]
+        group = drift.setdefault(scope, [])
+        group.append(dict(measurements=measurements))
+        blocked |= baseline_drift(group) or result["outcome"] == "measurement_path_changed"
+        return result["outcome"] == "passed"
+
+    def join(t, actions):
+        code = splice(text, [(cuts[a["id"]],a) for a in actions])
+        patches[t["id"]] = code
+        program.patch(root/t["id"], plan["source"], code, replay)
+        return test(t, "entry", "visible")
+
+    stop = "candidate_limit"
+    # Reserve Selection for every promising path before offering another Visible experiment.
+    reserved = 0
+    for _ in range(plan["limit"]):
+        if remaining-reserved < unit:
+            stop = "pair_budget"
+            break
+        action = choose(root, plan, cuts, history, calls, remaining-reserved, replay)
+        if not action or action["route"] == "stop":
+            stop = "agent_stop" if action else "no_more_routes"
+            break
+        cut = cuts[action["id"]]
+        code, _ = implementation(cut, action)
+        key = fingerprint([action, code])[:20]
+        parent = history[-1]["candidate"] if history else None
+        trial = dict(id=key, parent=parent, action=action, local={}, entry={})
+        trials.append(trial)
+        local_gain = test(trial, "local", "visible")
+        record = evidence(trial["local"]["visible"])
+        if local_gain and not blocked and remaining-reserved >= 3*unit and join(trial, [action]):
+            reserved += 2*unit
+        public = dict(action=action, candidate=key, local=record, gpu_ms=record["gpu_ms"])
+        if trial["entry"]:
+            public["entry"] = evidence(trial["entry"]["visible"])
+            public["gpu_ms"] += public["entry"]["gpu_ms"]
+        history.append(public)
+        if blocked:
+            stop = "global_instability"
+            break
+
+    def passed(record):
+        return record.get("outcome") == "passed"
+
+    promising = [t for t in trials if passed(t["entry"].get("visible", {}))]
+    # At most one joint experiment, on disjoint dataflows with independent local gains.
+    if not blocked and stop != "agent_stop" and remaining-reserved >= 2*unit:
+        gains = [t for t in trials if passed(t["local"]["visible"]) and t["entry"]]
+        if gains:
+            a = gains[0]
+            b = next((t for t in gains if independent(cuts[a["action"]["id"]]["row"],
+                                                      cuts[t["action"]["id"]]["row"], profile["graph"])), None)
+            extra = sum(t not in promising for t in (a,b)) if b else 0
+            if b and remaining-reserved >= (2+extra)*unit:
+                parents = [a["id"], b["id"]]
+                joint = dict(id=fingerprint(parents)[:20], parents=parents, entry={})
+                trials.append(joint)
+                if join(joint, [a["action"],b["action"]]):
+                    promising.append(joint)
+
+    # No decisions below this point can feed the model.
+    shortlist = [] if blocked else [t["id"] for t in promising]
+    seal = fingerprint([context, calls, history, shortlist, remaining])
+    path = root/"selection.json"
+    saved = read_checkpoint(path, seal) if replay else cached(path, seal, lambda: shortlist)[0]
+    if saved != shortlist:
+        raise ValueError("selection differs from public evidence")
+    winners = []
+    for t in promising:
+        if blocked:
+            break
+        parents = t.get("parents", [t["id"]])
+        local = [r for r in trials if r["id"] in parents]
+        for r in local:
+            if not blocked and "selection" not in r["local"]:
+                test(r, "local", "selection")
+        if not blocked and all(passed(r["local"]["selection"]) for r in local) and test(t, "entry", "selection"):
+            winners.append(t)
+    if remaining < 0:
+        raise ValueError("exceeded pair budget")
+    result = dict(identity=context, hotspots=rows, regions=[c["fact"] for c in cuts.values()], stop=stop, trials=trials,
+                  recommended=False, calls=calls, costs=call_metrics(calls), used_pairs=plan["budget"]-remaining,
+                  public=history, reason="global_instability" if blocked else "no_confirmed_entry")
+    if winners and not blocked:
+        winner = max(winners, key=lambda t:min(r["score"] for r in t["entry"].values()))
+        # Only copy a deployment into the public root after independent validation.
+        deployment, reason = program.final(root, spec, plan, winner, inputs)
+        if reason == "passed":
+            program.patch(root, plan["source"], patches[winner["id"]], replay)
+            result["selected"] = winner["id"]
+        result.update(deployment=deployment, reason=reason, recommended=reason == "passed")
+    return result
+
+
+def verify(root):
+    plan = read_checkpoint(root/"plan.json")
+    if "version" not in plan:
+        from kernelagent.studies.discovery import verify as legacy
+        return legacy(root)
+    if (plan["version"] != 2 or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
+            or plan["agent"] not in ("local", "selection", "feedback", "cost-aware")
+            or not 1 <= plan["limit"] <= 3 or plan["expected_calls"] < 1
+            or len({fingerprint(plan["inputs"][k]) for k in SCENES}) != 3):
+        raise ValueError("unknown region protocol")
+    spec, _, text, _ = regions.parse(plan["source"], plan["entry"], normalize=True)
+    program.artifact(root/"original.py", plan["source"], True)
+    program.artifact(root/"normalized.py", text, True)
+    profile = read_checkpoint(root/"profile.json", fingerprint(plan))
+    result = search(root, plan, profile, spec)
+    saved = read_checkpoint(root/"region.json")
+    result["elapsed_ms"] = saved["elapsed_ms"]
+    if saved["elapsed_ms"] is not None and (not valid_time(saved["elapsed_ms"]) or saved["elapsed_ms"] < result["costs"]["model_ms"]):
+        raise ValueError("invalid search time")
+    if len(list(root.glob("decision-*.json"))) != len(result["calls"]) or len(list(root.glob("*/*/pairs/*.json"))) != result["used_pairs"]:
+        raise ValueError("unexpected decision or measurement outside the search budget")
+    if not result["recommended"] and any((root/name).exists() for name in ("experiment.py", "experiment.diff")):
+        raise ValueError("unverified entry exposed as a deployment")
+    if fingerprint(result) != fingerprint(saved):
+        raise ValueError("program result differs from sealed evidence")
+    return result
+
+
+def rebuild(root, captured=None):
+    result = verify(root)
+    if not result["recommended"]:
+        return dict(failure="no_recommendation")
+    plan = read_checkpoint(root/"plan.json")
+    if "version" not in plan:
+        return dict(failure="legacy_region")
+    if captured is None:
+        origin = plan["origin"]
+        if "scenarios" not in origin:
+            return dict(failure="capture_required")
+        captured = [inputs_for(c)[0] for c in (*origin["scenarios"], origin["final"])]
+    inputs = dict(zip(SCENES, captured, strict=True))
+    if {k:program.metadata(v) for k,v in inputs.items()} != plan["inputs"]:
+        raise ValueError("different deployment inputs")
+    spec = regions.parse(plan["source"], plan["entry"], normalize=True)[0]
+    request = dict(identity=result["deployment"]["identity"], spec=spec, timing=plan["timing"], runtime=plan["runtime"])
+    confirmation = program.independent_process(root, request, inputs)
+    if "failure" not in confirmation and not all(c["passed"] for c in confirmation["checks"].values()):
+        return dict(failure="validation", checks=confirmation["checks"])
+    return confirmation
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(Path(sys.argv[1]), **json.load(sys.stdin)), indent=2))

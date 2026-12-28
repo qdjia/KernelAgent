@@ -241,17 +241,25 @@ uv run --no-sync kernelagent optimize verify "results/$id.zip"
 ```powershell
 $src = 'examples/source/gated_projection.py'
 uv run --no-sync kernelagent optimize discover $src
-uv run --no-sync kernelagent optimize discover $src --run results/gates
+uv run --no-sync kernelagent optimize discover $src --run results/gates --max-candidates 3 --pair-budget 126
 uv run --no-sync kernelagent optimize verify results/gates
 ```
 
-不带 `--run` 只解析源码。执行时只提交可信文件，使用子进程与本地 GPU，最长 900 秒。支持独立的直线函数或无状态 `nn.Module.forward`，权重作为显式张量参数。默认按约束生成三个独立场景，亦可用 `--constraints` 或 `--inputs` 提供现有三场景规格。真实输入回放与合成数据要分开解释。
+不带 `--run` 只解析。执行限可信、无状态的直线函数或 `nn.Module.forward`，显式传入权重和连续 CUDA 张量，子进程限时 900 秒。可用 `--constraints` 或 `--inputs` 指定三场景输入。重跑同一命令续跑。混合表达式按计算顺序拆分，保留源码行映射。Visible 实际依赖和别名决定切分边界，按活动时间及启动次数排优先级。最多保留三个区域、尝试两个区域，最多再测一次无依赖的双区域组合，共享配对预算。
 
-先按 Visible 关联 GPU 活动排序，再排除矩阵库调用、共享逃逸、未证明的别名和无法降低为逐元素或末轴归约的区域。保留一个单输出连续区域，按完整语句切分，优先尝试活动时间最长的合法区域。活动耗时不能直接当作可节省的延迟。区域搜索使用 auto、两候选、两编译预算、每种输入预期调用 10 万次。局部及整段分别做 A/A 和交替 A/B。只有局部通过、完整入口也通过且独立 Final 校验成功，才能推荐接回。局部噪声内的 Triton 可做诊断性接回，始终不推荐。暂不导出 Inductor 可调用对象的源码替换。
+默认 `--agent local` 无模型请求。显式授权示例为 `uv run --no-sync --env-file .env kernelagent optimize discover $src --run results/gates-agent --agent feedback`。会发送相关表达式和公开测量，最多三次请求，可能计费。`selection` 仅选现有路线，`feedback` 可另提合法启动参数或归一化权重合并，`cost-aware` 在模型累计耗时超过公开配对耗时后改用本地选择。无效动作记入审计并回退。模型只看 Visible。候选冻结后才做 Selection，按最差场景选胜者，独立进程检查最终实现和 Final。
 
-`local.zip` 只证明区域结论。完整目录中的 `region.json`、原始配对、`experiment.py` 和 `experiment.diff`（发生接回时生成）支持独立复算。以整段的 `recommended` 为准，原文件始终不变。相同命令与目录复用检查点。对动态控制流、原地操作、复杂多输出、隐式实例状态，请先提取纯函数。另一个归约样例见 [centered_projection.py](examples/source/centered_projection.py)。
+局部和整个入口分别做 A/A 和交替 A/B。部署按 `--expected-calls`（默认每种输入 10 万次）核算准备及首调成本，搜索成本另计。查看 `region.json` 的 `result`，试验子目录仅供诊断。只有整段推荐才在任务根目录发布 `experiment.py` 和 `experiment.diff`，可用 `kernelagent optimize rebuild results/gates` 在本机重建合成输入并验证。原件始终保留。旧区域目录按旧证据范围复算。
 
-真实 SmolLM2 对照复用下方的本地权重。命令 `uv run --no-sync python -m benchmarks.discover_mlp results/real-mlp --assets results/model-assets/smol` 在三条请求上核对 MLP 适配与官方输出。用独立目录加 `--branch` 包含注意力后归一化和残差。省略 `--assets` 离线复核，不执行被测代码。
+真实 SmolLM2 对照使用显式参数适配入口，逐次核对官方输出。包含第 6 层 MLP、注意力后归一化至残差相加、末层归一化，分别测 Prefill 和单 token Decode。结果限定在对应入口。以下三组对照共用每个任务的输入和 Visible 图，首条命令只运行本地组，第二条明确授权最多 36 次模型请求。第三条离线复算完整三组，无需权重或 GPU，最后一条用权重重新捕获并验证推荐。
+
+```powershell
+$r = 'results/new-study'
+uv run --no-sync python -m benchmarks.discover_mlp $r --study --assets results/model-assets/smol
+uv run --no-sync --env-file .env python -m benchmarks.discover_mlp $r --study --assets results/model-assets/smol --live
+uv run --no-sync python -m benchmarks.discover_mlp $r --study
+uv run --no-sync python -m benchmarks.discover_mlp $r --rebuild --assets results/model-assets/smol
+```
 
 ### 真实模型上的路线选择
 

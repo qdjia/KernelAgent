@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 from types import ModuleType
+from kernelagent.analysis.graph import valid_time
 from kernelagent.benchmarking.costs import CALLS, SAMPLED, assessment, cache_state
 from kernelagent.benchmarking.experiment import load_object
 from kernelagent.benchmarking.pair import fingerprint
@@ -121,6 +122,15 @@ def validate_reply(action, request, result, plan):
                 or result.keys() - {"failure", "exit_code", "scenario", "kind", "detail", "position", "stage",
                                     "graphs", "dispatches", "winerror", "error_type"}):
             raise ValueError("conflicting worker status")
+        return
+    if action == "program":
+        if set(result["checks"]) != {"visible", "selection", "final"} or result["identity"] != request["identity"]:
+            raise ValueError("incomplete independent validation")
+        if (not valid_time(result["setup_ms"]) or result["first_ms"].keys() != result["checks"].keys()
+                or any(len(times) != 2 or not all(map(valid_time, times)) for times in result["first_ms"].values())):
+            raise ValueError("invalid entry setup or first call cost")
+        for check in result["checks"].values():
+            verify_check({}, check, request["timing"])
         return
     if action == "probe":
         if result.keys() - {"environment", "device", "driver", "initial_cache", "caches", "check"}:
@@ -342,6 +352,9 @@ if __name__ == "__main__":
         result = measure(**request)
     elif action == "probe":
         result = diagnostics()
+    elif action == "program":
+        from kernelagent.runtime.program import deploy
+        result = deploy(**request)
     elif action == "rebuild":
         result = rebuild(Path(request["archive"]))
     save_result(Path(path), result)

@@ -124,6 +124,8 @@ def expression(op, operands, reduction_dtype=None):
 
 def program_key(plan):
     key = fingerprint(plan)[:16]
+    if "warps" in plan:
+        key += f"_w{plan['warps']}"
     if "anchor" in plan:
         return key + f"_r{plan['anchor']}"
     if plan["config"]["generator"] >= 3:
@@ -164,6 +166,7 @@ def emit(plan):
     if "anchor" in plan:
         body = reduction.body(plan, symbol, pointers, types, operations)
     else:
+        launch_options = f"num_warps={plan['warps']}, " if "warps" in plan else ""
         body = f'''
 
 @triton.jit
@@ -187,7 +190,7 @@ def _prepare(*xs):
 def _launch(*xs):
     out, n, grid = _prepare(*xs)
     with torch.cuda.device(out.device):
-        {symbol}[grid](*xs, out, n, {block}, enable_fp_fusion=False)
+        {symbol}[grid](*xs, out, n, {block}, {launch_options}enable_fp_fusion=False)
     return out
 '''
     # Only rename our own identifiers, before inserting the user signature.

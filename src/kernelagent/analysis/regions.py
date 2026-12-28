@@ -17,7 +17,7 @@ def function(names, body):
         "    " + ast.unparse(stmt) + "\n" for stmt in body)
 
 
-def parse(source, entry=None):
+def parse(source, entry=None, *, normalize=False):
     if len(source.encode("utf8")) > 128 << 10:
         raise ValueError("isolate one entry under 128 KiB")
     tree = ast.parse(source)
@@ -50,6 +50,8 @@ def parse(source, entry=None):
     occupied = {"torch", "nn", "F", "op", "_ka_region", "triton", "tl", "libdevice"}
     if entry in {"_prepare", "_launch"} or entry.startswith("_ka_"):
         raise ValueError("entry identifier conflicts with generated kernel")
+    if normalize:
+        return normalize_entry(source, tree, fn, entry)
     bound = set(names)
     blocks = []
     for i, stmt in enumerate(fn.body):
@@ -92,6 +94,60 @@ def parse(source, entry=None):
     return dict(entry=entry, module=module, names=names, blocks=blocks), fn.body
 
 
+def normalize_entry(source, tree, fn, entry):
+    """Name expressions in Python evaluation order, without duplicating operands."""
+    taken = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} | {a.arg for a in fn.args.args}
+    names = {a.arg: a.arg for a in fn.args.args}
+    body, origins = [], []
+
+    def fresh():
+        name = f"_value{len(body)}"
+        while name in taken:
+            name += "_"
+        taken.add(name)
+        return name
+
+    def emit(stmt, original):
+        body.append(stmt)
+        origins.append([original.lineno, original.end_lineno])
+
+    class Split(ast.NodeTransformer):
+        def visit_Name(self, node):
+            return ast.Name(names.get(node.id, node.id), ast.Load())
+
+        def visit(self, node):
+            child = super().visit(node)
+            if node is not expr and isinstance(node, (ast.Call, ast.BinOp)) and mixed:
+                name = fresh()
+                emit(ast.Assign([ast.Name(name, ast.Store())], child), node)
+                return ast.Name(name, ast.Load())
+            return child
+
+    for stmt in fn.body:
+        if isinstance(stmt, ast.Return) and stmt is fn.body[-1] and stmt.value:
+            target = None
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target = stmt.targets[0].id
+            if target in {"torch", "F", "nn"}:
+                raise ValueError("cannot overwrite a library binding")
+        else:
+            raise ValueError(f"expected a straight-line tensor assignment at line {stmt.lineno}")
+        expr = stmt.value
+        mixed = any(isinstance(n, ast.MatMult) or isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr in LIBRARY for n in ast.walk(expr))
+        value = Split().visit(expr)
+        if target:
+            name = fresh() if target in names else target
+            names[target] = name
+            emit(ast.Assign([ast.Name(name, ast.Store())], value), stmt)
+        else:
+            emit(ast.Return(value), stmt)
+    fn.body = body
+    text = ast.unparse(ast.fix_missing_locations(tree)) + "\n"
+    spec, body = parse(text, entry)
+    return spec, body, text, origins
+
+
 def groups(blocks):
     # Split at library calls and disconnected components. Never cut an expression.
     start = 0
@@ -118,7 +174,7 @@ def extract(body, row):
     return prefix, function(row["inputs"], body[first:end] + tail)
 
 
-def analyze(spec, body, profile):
+def analyze(spec, body, profile, *, programs=None):
     graph = profile["graph"]
     if "reason" in graph:
         raise ValueError(graph["reason"])
@@ -173,6 +229,8 @@ def analyze(spec, body, profile):
             except ValueError as exc:
                 row["skip"] = str(exc)
             else:
+                if programs is not None:
+                    programs[i] = program
                 row["strategy"] = "row" if "anchor" in program else "pointwise"
         if produced[-1] and len(last) == 1:
             refs[produced[-1]] = last[0]

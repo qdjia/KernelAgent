@@ -23,6 +23,39 @@ from kernelagent.runtime.trials import calibrate_timing, verify_pair_record
 
 
 class DecisionTests(unittest.TestCase):
+    def test_region_decision_replay_and_boundaries(self):
+        from kernelagent.agent.regions import choose, validate, legal
+
+        cuts = {k: dict(fact=dict(id=k), program={}, routes={"triton":"code"}, weighted=None)
+                for k in ("a", "b", "c")}
+        plan = dict(agent="feedback", limit=3, model="fake", expected_calls=500, runtime={"device":"mock"},
+                    inputs={"selection":"private-secret", "final":"final-key"})
+        change = dict(id="b", route="launch", block=128, warps=2)
+        reply = dict(change, hypothesis="reduce idle lanes", risk="underfilled blocks")
+        routes = legal(cuts, [], True)
+        for invalid in (dict(reply, warps=3), dict(reply, block=256, warps=4), dict(reply, id="foreign"),
+                        dict(reply, code="import os")):
+            with self.assertRaises(ValueError):
+                validate(invalid, routes, cuts, [])
+        with self.assertRaises(ValueError):
+            validate(reply, routes, cuts, [dict(action=change)])
+        self.assertNotIn("launch", legal(cuts, [], False)["a"])
+        history = [dict(candidate="1", action=dict(id="a", route="triton"), local=dict(outcome="within_noise"))]
+        with TemporaryDirectory() as tmp, patch("kernelagent.agent.regions.model_settings",
+                return_value=model_settings(planner_model="fake")), patch(
+                "kernelagent.agent.decision.ChatBackend.complete", return_value=ModelReply(json.dumps(reply), {})) as api:
+            for replay in (False, False, True):
+                calls = []
+                actual = choose(Path(tmp), plan, cuts, history, calls, 9, replay)
+                self.assertEqual(actual, change)
+                self.assertEqual(call_metrics(calls)["model_calls"], 1)
+            api.assert_called_once()
+            payload = json.dumps(api.call_args.args[-1])
+            self.assertIn("within_noise", payload)
+            for private in ("private-secret", "final-key"):
+                self.assertNotIn(private, payload)
+        self.assertNotIn("c", legal(cuts, history+[dict(action=change)], True))
+
     def test_forecast_uses_completed_public_steps(self):
         plan = dict(contract=22, limits=dict(max_candidates=2, pairs_per_candidate=18),
                     compiler=dict(expected_calls=1000), agent={})

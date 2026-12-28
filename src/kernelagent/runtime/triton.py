@@ -16,6 +16,11 @@ def launch_block(name):
     return int(suffix) if marker else None
 
 
+def warps(name):
+    _, marker, suffix = name.partition("_w")
+    return int(suffix.split("_")[0]) if marker else reduction.WARPS
+
+
 def row_anchor(name):
     _, marker, index = name.rpartition("_r")
     return int(index) if marker else None
@@ -42,9 +47,8 @@ class Direct:
                 matches = args[-1] == self.block
             else:
                 rows, width = args[self.anchor].shape
-                matches = (kwargs["grid"] == (rows,) and args[-2:] == (width, reduction.block_for(width))
-                           and kwargs["num_warps"] == reduction.WARPS)
-            if not matches or kwargs["enable_fp_fusion"]:
+                matches = (kwargs["grid"] == (rows,) and args[-2:] == (width, reduction.block_for(width)))
+            if not matches or kwargs.get("num_warps", reduction.WARPS) != warps(name) or kwargs["enable_fp_fusion"]:
                 self.mismatch = True
                 raise RuntimeError("Triton launch differs from frozen schedule")
             binary = run(self.kernel, *args, **kwargs)
@@ -71,10 +75,11 @@ class Direct:
 
         prepare = "_prepare_" if self.fn.__name__ == "_prepare" else "_prepare"
         out, n, grid = self.fn.__globals__[prepare](*args)
-        options = {}
+        options = {"num_warps": warps(self.kernel.__name__)} if "_w" in self.kernel.__name__ else {}
         schedule = {}
         if self.anchor is not None:
             schedule = reduction.schedule(args[self.anchor].shape)
+            schedule["num_warps"] = warps(self.kernel.__name__)
             self.block = schedule["block"]
             options["num_warps"] = schedule["num_warps"]
         hits = []

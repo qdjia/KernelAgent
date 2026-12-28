@@ -149,6 +149,47 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(any("escaping" in r.get("skip","") for r in rows))
         self.assertFalse(any("strategy" in r for r in rows))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    @isolated_profile
+    def test_inline_regions_and_independent_edits(self):
+        from kernelagent.analysis import regions
+        from kernelagent.agent.discovery import independent
+        from kernelagent.optimization.regions import splice
+        from kernelagent.runtime.inputs import profile_entry, load_entry
+
+        x = torch.randn(64, 64, device="cuda")
+        prefix = "import torch\nimport torch.nn.functional as F\ndef f(x):\n    a=x @ x.transpose(0, 1)\n    "
+        for expr in ("b=F.silu(a)*a\n    return b@x", "return (F.silu(a) * a) @ x",
+                     "a=F.silu(a)*a\n    return a@x", "return F.linear(\n        F.silu(a)*a, x)"):
+            code = prefix + expr
+            spec, body, text, locations = regions.parse(code, normalize=True)
+            fn = load_entry(text, "f.py", "f")
+            torch.testing.assert_close(load_entry(code, "old.py", "f")(x), fn(x), rtol=0, atol=0)
+            profile = profile_entry(fn, "f.py", (x,), graph=True)
+            rows = regions.analyze(spec, body, profile)
+            cut, = [r for r in rows if "strategy" in r]
+            self.assertEqual(cut["strategy"], "pointwise")
+            self.assertEqual(len(cut["nodes"]), 2)
+            self.assertEqual(locations[cut["span"][0]][0], 6 if expr.startswith("return F") else 5)
+
+        code = "import torch\ndef f(x):\n    a=x.sigmoid()*x\n    b=x.relu()+x\n    return a@b"
+        spec, body, text, _ = regions.parse(code, normalize=True)
+        fn = load_entry(text, "f.py", "f")
+        profile = profile_entry(fn, "f.py", (x,), graph=True)
+        rows = [r for r in regions.analyze(spec, body, profile) if "strategy" in r]
+        self.assertTrue(independent(*rows, profile["graph"]))
+        self.assertFalse(independent(rows[0], rows[0], profile["graph"]))
+        edits = []
+        for i, row in enumerate(rows):
+            row["id"] = str(i)
+            _, fragment = regions.extract(body, row)
+            edits.append((dict(row=row, routes={"native":fragment}), dict(route="native")))
+        with self.assertRaises(ValueError):
+            splice(text, [edits[0], edits[0]])
+        joined = load_entry(splice(text, edits), "joined.py", "f")
+        for arg in (x, x[:17,:17].contiguous()):
+            torch.testing.assert_close(joined(arg), fn(arg), rtol=0, atol=0)
+
     def test_probe_protocol(self):
         env = dict(cuda=True, compile_api=True, backends=["inductor"], triton={"triton": "test"})
         x = torch.randn(8)

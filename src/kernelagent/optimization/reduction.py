@@ -154,6 +154,6 @@ def _prepare(*xs):
 def _launch(*xs):
     out, width, grid = _prepare(*xs)
     with torch.cuda.device(out.device):
-        {symbol}[grid](*xs, out, width, triton.next_power_of_2(width), num_warps={WARPS}, enable_fp_fusion=False)
+        {symbol}[grid](*xs, out, width, triton.next_power_of_2(width), num_warps={plan.get("warps", WARPS)}, enable_fp_fusion=False)
     return out
 '''
