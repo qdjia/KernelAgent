@@ -43,11 +43,11 @@ def apply(x, scale):
 """
 
 
-def capture(assets, branch, final=False):
+def capture(assets, branch, final=False, layer_index=LAYER):
     import torch
 
-    model, tokenizer, hashes, version = load_smol(assets, REVISION, LAYER, "float32")
-    layer = model.model.layers[LAYER]
+    model, tokenizer, hashes, version = load_smol(assets, REVISION, layer_index, "float32")
+    layer = model.model.layers[layer_index]
     mlp = layer.mlp
     weights = (mlp.gate_proj.weight, mlp.up_proj.weight, mlp.down_proj.weight)
     if branch or final:
@@ -73,7 +73,7 @@ def capture(assets, branch, final=False):
                 args = (x.flatten(0, 1), *weights)
                 torch.testing.assert_close(adapter(*args).view_as(y), y, rtol=0, atol=0)
                 rows[label].append(args)
-    return source, rows, dict(model=MODEL, revision=REVISION, assets=hashes, transformers=version, layer="model.norm" if final else LAYER,
+    return source, rows, dict(model=MODEL, revision=REVISION, assets=hashes, transformers=version, layer="model.norm" if final else layer_index,
                       prompts=PROMPTS, attention=model.config._attn_implementation, adapter="bitwise verified")
 
 

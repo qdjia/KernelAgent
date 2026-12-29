@@ -5,7 +5,7 @@ from multiprocessing import get_context
 from pathlib import Path
 from statistics import geometric_mean
 
-from benchmarks.discover_mlp import BRANCH, capture
+from benchmarks.discover_mlp import BRANCH, LAYER, capture
 from kernelagent.agent.decision import call_metrics
 from kernelagent.agent.discovery import GPU, SCENES, TIMING, rebuild, run, verify
 from kernelagent.agent.model_api import model_settings
@@ -107,24 +107,31 @@ def samples(task, assets):
     if task["source"] == VISION:
         rows, origin = resnet(assets)
     else:
-        source, captured, origin = capture(assets/"smol", True)
+        source, captured, origin = capture(assets/"smol", True, layer_index=task.get("layer", LAYER))
         if source != task["source"]:
             raise ValueError("SmolLM2 source mismatch")
         rows = captured["prefill"]
     return dict(captured=rows, origin=origin)
 
 
-def collect(folder, task, mode, assets):
+def collect(root, task, mode, assets, reference, memory):
     import torch
 
     with torch.no_grad(), execution_lock(GPU):
         data = samples(task, assets)
-    root = folder/mode
     r = run(root, task["source"], **data, agent=mode, limit=task["slots"], pair_budget=task["pairs"],
-            reference=folder/"local" if mode != "local" else None)
+            reference=reference, memory=memory)
     if r["recommended"]:
         with execution_lock(GPU):
             cached(root/"recheck.json", fingerprint(r), lambda: rebuild(root, data.get("captured")))
+
+
+def execute(path, task, mode, assets, *, reference=None, memory=None):
+    if (path/"region.json").exists() and ((path/"recheck.json").exists() or not verify(path)["recommended"]):
+        return
+    print("collect", path, flush=True)
+    with get_context("spawn").Pool(1) as pool:
+        pool.apply(collect, (path, task, mode, assets, reference, memory))
 
 
 def frozen(folder, plan, result, model, replay):
@@ -156,14 +163,22 @@ def metrics(r):
     local = [t["local"]["visible"] for t in trials if "local" in t]
     entry = [t["entry"]["visible"] for t in trials if t["entry"]]
     actions = r["decisions"]
-    change = any(a["changed"] for a in actions)
+    winner = next((a for a in actions if a["candidate"] and a["candidate"] == r.get("selected")), {})
+    costs = r["costs"]
     novel = {a["candidate"] for a in actions if a["source"] == "generated"}
-    return dict(tasks=1, supported=1, changed=int(change), changed_wins=int(change and r["recommended"]),
+    return dict(tasks=1, supported=1, changed=int(any(a["changed"] for a in actions)),
+                changed_wins=int(winner.get("changed",False)),
+                direct_wins=int(winner.get("source") in ("generated","selected")),
+                fallback_wins=int(winner.get("source") == "fallback"),
+                revision_wins=int(winner.get("relation") == "revision"),
+                requests=costs["model_calls"], tokens=costs["tokens"].get("total_tokens",0), model_ms=costs["model_ms"],
+                total_ms=r.get("total_ms") or 0, missing_total=int(r.get("total_ms") is None),
+                environment_failed=int(any(v["outcome"] == "environment_unavailable" for v in steps)),
                 novel=len(novel), novel_wins=int(r.get("selected") in novel),
                 revisions=sum(a["relation"] == "revision" for a in actions),
                 fallbacks=sum(a["source"] == "fallback" for a in actions),
                 stops=sum(a["source"] == "stop" for a in actions),  regions=len(r["regions"]), discovered=int(bool(r["regions"])),
-                generated=int(bool(trials)), attempted=len(trials),
+                generated_tasks=int(bool(trials)), generated=len(local), joint_trials=len(trials)-len(local), attempted=len(trials),
                 correct=sum(v["check"]["passed"] for v in local),
                 local_pass=sum(v["outcome"] == "passed" for v in local),
                 joined=len(entry), entry_correct=sum(v["check"]["passed"] for v in entry),
@@ -173,8 +188,41 @@ def metrics(r):
                 settle_ms=sum(v.get("settle_ms", 0) for v in steps), elapsed_known_ms=r["elapsed_ms"] or 0, missing_elapsed=int(r["elapsed_ms"] is None))
 
 
-def study(root, assets=None, live=False, split=None):
+def deployment(target, r, counts, calls):
+    """Return the worst amortized scene. No gain credited without a verified rebuild."""
+    from math import floor
     from kernelagent.runtime.deployment import validate_reply
+
+    if not r["recommended"]:
+        return 1.0, None
+    reply = read_checkpoint(target/"recheck.json", fingerprint(r))
+    validate_reply("program", dict(identity=r["deployment"]["identity"], timing=TIMING), reply, None)
+    counts["rebuilt"] = int("failure" not in reply and all(v["passed"] for v in reply["checks"].values()))
+    if not counts["rebuilt"]:
+        return 1.0, None
+    trial = next(t for t in r["trials"] if t["id"] == r["selected"])
+    costs = entry_costs(trial, r["deployment"], calls)
+    payback = None
+    if r.get("total_ms") is not None:
+        payback = max(floor((r["total_ms"] + costs[k]["extra_ms"]) /
+                      (s["stats"]["baseline_ms"] - s["stats"]["candidate_ms"])) + 1
+                      for k,s in trial["entry"].items())
+    return min(v["baseline_total_ms"]/v["candidate_total_ms"] for v in costs.values()), payback
+
+
+def report(totals, ratios):
+    for name, counter in totals.items():
+        counter = dict(counter)
+        winners = ratios.get(name, [])
+        if "supported" in counter:
+            # These tasks ran the original on this device. Static rejections have no baseline.
+            n = counter["supported"]
+            counter.update(comparable=n, conditional_geomean=geometric_mean(winners) if winners else None,
+                           all_geomean=geometric_mean(winners + [1.]*(n-len(winners))) if n else None)
+        print(name, {k:round(v,4) if isinstance(v,float) else v for k,v in counter.items()})
+
+
+def study(root, assets=None, live=False, split=None):
     design = manifest()
     path = root/"design.json"
     if assets:
@@ -211,9 +259,8 @@ def study(root, assets=None, live=False, split=None):
         common = None
         for mode in modes:
             target = folder/mode
-            if assets and not (target/"region.json").exists():
-                with get_context("spawn").Pool(1) as pool:
-                    pool.apply(collect, (folder,task,mode,assets))
+            if assets:
+                execute(target, task, mode, assets, reference=folder/"local" if mode != "local" else None)
             r = verify(target)
             plan = read_checkpoint(target/"plan.json")
             if (plan["source"] != task["source"] or plan["agent"] != mode or plan["limit"] != task["slots"]
@@ -228,21 +275,13 @@ def study(root, assets=None, live=False, split=None):
                 raise ValueError("online workloads differ")
             labels = (["all-local"] if mode == "local" else []) + ([mode] if task["online"] else [])
             counts = metrics(r)
-            counts.update(requests=r["costs"]["model_calls"], tokens=r["costs"]["tokens"].get("total_tokens",0),
-                          model_ms=r["costs"]["model_ms"])
             if any(c["source"] != "real_api" for c in r["calls"]):
                 raise ValueError("unverified model provider")
             winner = next((d["source"] for d in r["decisions"] if d["candidate"] and d["candidate"] == r.get("selected")), "-")
-            counts["direct_wins"] = int(winner in ("selected","generated"))
             counts["negative_wins"] = int(task["negative"] and r["recommended"])
             print(name, mode, r["reason"], winner, [(d["source"],d["relation"]) for d in r["decisions"]], flush=True)
             if r["recommended"]:
-                reply = read_checkpoint(target/"recheck.json", fingerprint(r))
-                validate_reply("program", dict(identity=r["deployment"]["identity"], timing=TIMING), reply, None)
-                counts["rebuilt"] = int("failure" not in reply and all(v["passed"] for v in reply["checks"].values()))
-                trial = next(t for t in r["trials"] if t["id"] == r["selected"])
-                costs = entry_costs(trial, r["deployment"], plan["expected_calls"])
-                ratio = min(v["baseline_total_ms"]/v["candidate_total_ms"] for v in costs.values())
+                ratio, _ = deployment(target, r, counts, design["calls"])
                 print("deployment", round(ratio,3), "rebuild", counts["rebuilt"])
                 for label in labels:
                     ratios.setdefault(label, []).append(ratio)
@@ -261,9 +300,7 @@ def study(root, assets=None, live=False, split=None):
                 print(name, "fixed", ids, "of", [s["candidate"] for s in r["public"]],
                       "selected", r.get("selected"), cost["model_calls"], cost["tokens"].get("total_tokens",0),
                       round(cost["model_ms"]), flush=True)
-    for name, counter in totals.items():
-        print(name, {k:round(v,2) for k,v in counter.items()},
-              "deployed_geomean", geometric_mean(ratios[name]) if name in ratios else None)
+    report(totals, ratios)
 
 
 if __name__ == "__main__":

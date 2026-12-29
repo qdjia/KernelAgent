@@ -31,7 +31,7 @@ uv sync --locked --python 3.12 --extra cuda --extra compiler --extra llm --extra
 uv run --no-sync kernelagent optimize discover examples/source/gated_projection.py --run results/gates
 ```
 
-[开放基准与归因](#开放基准与归因) · [计算图](#复核计算图和优化机会) · [优化区域与预算](#从整段入口发现可尝试的区域) · [工作台截图](portfolio/workbench.png)
+[跨任务经验](#跨任务经验) · [开放基准与归因](#开放基准与归因) · [计算图](#复核计算图和优化机会) · [优化区域与预算](#从整段入口发现可尝试的区域) · [工作台截图](portfolio/workbench.png)
 
 ## 快速开始
 
@@ -286,6 +286,46 @@ uv run --no-sync python -m benchmarks.discover_mlp $r --study
 uv run --no-sync python -m benchmarks.discover_mlp $r --rebuild --assets results/model-assets/smol
 ```
 
+### 跨任务经验
+
+`optimize discover` 默认离线决策，不读写经验。可以显式从已完成的区域实验建立本地 SQLite 库。学习时重放证据验证，保存区域指纹、候选配置、已观察结果及来源摘要。库中没有源码、模型权重和激活。只有完整入口通过筛选、独立验证和部署判定的单区域候选才能成为正向建议。
+
+**复核公开对照**。解压 [迁移实验](portfolio/transfer.zip) 后可以离线重建开发快照、核对每次检索、复算 4 组实验。需要 Python 3.12，无需 GPU 或 API。
+
+```powershell
+$r = "results/transfer-$([guid]::NewGuid().ToString('N'))"
+Expand-Archive portfolio/transfer.zip $r
+uv run --locked --isolated python -m benchmarks.transfer $r
+uv run --locked --isolated kernelagent optimize verify "$r/wider/memory"
+Get-Content "$r/layer/memory/experiment.diff"
+```
+
+**迁移到新任务**。下面先从宽度 1024 的缩放 Softmax 学习，再用 1536 列重测。最后一步需要上文的 CUDA 编译环境。也可把 `--run` 目录放在工作台根目录下，在“优化源码 → 区域实验与跨任务经验”核验并导入。用 `optimize memory <库> --forget <观察ID>` 移除指定记录。已开始的任务从自身检查点恢复，不受库的后续增删影响。
+
+```powershell
+$db = "$r/private.db"
+uv run --no-sync kernelagent optimize memory $db --learn "$r/scaled"
+uv run --no-sync kernelagent optimize memory $db
+(Get-Content "$r/wider/local/plan.json" -Raw -Encoding UTF8 | ConvertFrom-Json).result.origin |
+    ConvertTo-Json -Depth 10 | Set-Content "$r/inputs.json" -Encoding UTF8
+uv run --no-sync kernelagent optimize discover "$r/wider/local/original.py" --memory $db --run "$r/retest" --inputs "$r/inputs.json" --max-candidates 2 --pair-budget 90
+```
+
+检索只使用 Visible 的已验证单输出子图。按首次使用重新编号参数，保留操作顺序、常量、精度、广播、归约及输出约束。设备、软件、生成器和计时协议必须匹配。同布局精确匹配或同语义跨尺度匹配才可能优先复验。元素量与归约宽度变化均不超过 4 倍且复用周期足够时，先测历史胜者，当前 Visible 完整入口通过后可提前结束探索。常量不同只作结构参考。数值失败和适用的负收益只能降序。GPU 复测、Selection 和独立 Final 仍有否决权。
+
+**实测**。8 个开发任务和 8 个新任务，另有单列数值压力测试。4 个任务轮换执行顺序，最多 2 个候选、90 对。共用本机磁盘编译缓存，每次独立进程，模型只收到本次公开事实和允许的历史摘要。下表计入全部 4 个可比较任务，未推荐按 1×，每场景 10 万次取较保守部署比。优化时间从接收源码与输入到最终判定，包含图采集、1024 次预稳定、模型等待及部署验证，不含外部激活采集和额外重建。
+
+| 策略 | 推荐 | 候选 | GPU 配对 | 模型调用 | 优化秒数 | 部署几何均值 |
+|---|---:|---:|---:|---:|---:|---:|
+| Local | 3/4 | 8 | 180 | 0 | 58.45 | 1.468× |
+| Local + Memory | 2/4 | 6 | 126 | 0 | 44.43 | 1.422× |
+| Agent | 0/4 | 8 | 108 | 8 | 41.47 | 1.000× |
+| Agent + Memory | 2/4 | 6 | 144 | 4 | 45.47 | 1.443× |
+
+两条优先建议均通过复验，分别为缩放 Softmax 和 SmolLM2 第 6 层迁移到第 8 层的归一化。两者均跳过模型。小尺寸 QuickGELU 的本地与记忆组选了相同路线，但后者完整入口测量不稳定，保留原实现。12 次模型调用中 2 次引用了有效父实验并修订配置，均未成为正式推荐。没有证据支持把两次成功迁移归为模型收益。
+
+重新采集使用下节的模型资产。换用空目录，执行 `uv run --no-sync --env-file .env python -m benchmarks.transfer results/new-transfer --assets results/model-assets --live` 会授权最多 16 次 API 请求。省略 `--live` 仅运行本地两组。两次实验应使用不同目录。原始样本见每个候选下的 `local/pairs` 和 `entry/pairs`，检索记录见 `experience.json`，决策见 `region.json`。
+
 ### 开放基准与归因
 
 [冻结任务定义和运行入口](benchmarks/open_ops.py) 包含开发 5 例、验证 4 例和留出 5 例。14 例全部进入分母，两个不安全入口静态拒绝。轻量任务限一个候选、9 对，6 个深入任务限三个候选、126 对。实际计时均采用 128 次预热、21 个块、每块 16 次、三轮 A/A 和交替 A/B。区域协议 v3 在每个比较前额外运行 1024 次基线并同步，耗时独立记录。正式实验在 i9-14900HX 上将实验进程固定到逻辑 CPU 24，其他机器应独立验证亲和性。GPU 锁仅覆盖 GPU 阶段，同一目录仍由任务锁互斥。
@@ -302,7 +342,7 @@ uv run --no-sync python -m benchmarks.discover_mlp $r --rebuild --assets results
 | Selection | 10 | 162 | 10 | 2/4 | 0 |
 | Feedback | 8 | 108 | 9 | 1/4 | 0 |
 
-另有 9 次固定证据请求，只按选择逐步揭示 Local 已测路线的 Visible 结果，覆盖已知胜者不代表创造收益。部署几何均值只统计正式推荐，按每形状 10 万次、两场景较差值计算，不计搜索。实验按 Local 先行、两模型组交替顺序执行，可能受缓存影响。ResNet 本地任务从检查点恢复，缺失的整段搜索时间单列。
+另有 9 次固定证据请求，只按选择逐步揭示 Local 已测路线的 Visible 结果，覆盖已知胜者不代表创造收益。离线报告同时给出正式推荐条件均值与全部可比较任务均值，后者未推荐按 1×。按每形状 10 万次、两场景较差值计算，不计搜索。实验按 Local 先行、两模型组交替顺序执行，可能受缓存影响。ResNet 本地任务从检查点恢复，缺失的整段搜索时间单列。
 
 **重新采集** 需要前述编译环境、下文 SmolLM2 权重目录、匹配的 TorchVision 0.26.0+cu128 和 Pillow。在 `results/model-assets` 放置 [公开图片 dog.jpg](https://github.com/pytorch/hub/raw/master/images/dog.jpg) 和 [ResNet-18 权重](https://download.pytorch.org/models/resnet18-f37072fd.pth)。TorchVision 仅供研究入口使用。可用 `uv pip install --no-deps --index-url https://download.pytorch.org/whl/cu128 torchvision==0.26.0+cu128` 安装。最后一条命令显式授权外部 API，最多 36 次，无自动重试。复算已有归档时请省略 `--assets` 与 `--live`。
 

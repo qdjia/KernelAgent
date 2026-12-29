@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 
+from kernelagent.agent import experience
 from kernelagent.agent.decision import call_metrics
 from kernelagent.agent.model_api import model_settings
 from kernelagent.agent.regions import attribution, choose
@@ -24,7 +25,8 @@ SCENES = ("visible", "selection", "final")
 
 
 def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
-        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000):
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None):
+    begin = perf_counter()
     import torch
 
     spec, body, normalized, _ = regions.parse(source, entry, normalize=True)
@@ -46,12 +48,14 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
             if len({fingerprint(v) for v in metadata.values()}) != 3:
                 raise ValueError("independent samples required")
             unit = 3*timing["rounds"]
-            version = read_checkpoint(root/"plan.json")["version"] if (root/"plan.json").is_file() else 3
+            version = read_checkpoint(root/"plan.json")["version"] if (root/"plan.json").is_file() else 4
             plan = dict(version=version, source=source, entry=spec["entry"], runtime=sysinfo(), timing=timing,
                         environment=inductor.environment(), inputs=metadata, origin=origin, agent=agent,
                         expected_calls=expected_calls, compiler=dict(expected_calls=expected_calls), contract=22,
                         model=model_settings("planner")["planner_model"] if agent != "local" else None,
                         limit=limit, budget=pair_budget if pair_budget is not None else unit*(4*limit+2))
+            if version >= 4:
+                plan["memory"] = memory is not None
             if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
                 raise ValueError(f"expected 1..3 candidates, positive horizon and at least {unit} pairs")
             if agent != "local" and not plan["model"]:
@@ -77,11 +81,12 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
                 return label_profile(profile_entry(target, root/"normalized.py", inputs["visible"], graph=True),
                                      normalized.splitlines(), "visible")
 
-            profile = cached(root/"profile.json", fingerprint(plan), trace)[0]
-        resumed = any(root.glob("*/local")) or (root/"calls.db").exists()
+            profile, profile_reused = cached(root/"profile.json", fingerprint(plan), trace)
         started = perf_counter()
-        result = search(root, plan, profile, spec, (baseline, inputs))
-        result["elapsed_ms"] = None if resumed else (perf_counter()-started)*1000
+        result = search(root, plan, profile, spec, (baseline, inputs), memory)
+        result["elapsed_ms"] = None if profile_reused else (perf_counter()-started)*1000
+        if version >= 4:
+            result["total_ms"] = None if profile_reused else (perf_counter()-begin)*1000
         cached(root/"region.json", fingerprint(result), lambda: result)
     return verify(root)
 
@@ -142,11 +147,20 @@ def independent(a, b, graph):
     return True
 
 
-def search(root, plan, profile, spec, live=None):
+def search(root, plan, profile, spec, live=None, memory=None):
     rows, cuts, text = opportunities(plan, profile)
     baseline, inputs = live or (None, None)
     replay = not live
     context = fingerprint([plan, profile])
+    hints = None
+    if plan.get("memory"):
+        path = root/"experience.json"
+        snapshot = read_checkpoint(path, context) if replay else cached(
+            path, context, lambda: experience.lookup(memory, plan, cuts))[0]
+        if not valid_time(snapshot["ms"]):
+            raise ValueError("invalid retrieval time")
+        context = fingerprint([context, snapshot])
+        hints = dict(snapshot)
     unit = plan["timing"]["rounds"]*3
     remaining = plan["budget"]
     calls, history, trials = [], [], []
@@ -206,9 +220,11 @@ def search(root, plan, profile, spec, live=None):
         if remaining-reserved < unit:
             stop = "pair_budget"
             break
-        action = choose(root, plan, cuts, history, calls, remaining-reserved, replay)
+        action = choose(root, plan, cuts, history, calls, remaining-reserved, replay, memory=hints)
         if not action or action["route"] == "stop":
             stop = "agent_stop" if action else "no_more_routes"
+            if hints and hints.get("early_stop"):
+                stop = "retested_entry_passed"
             break
         cut = cuts[action["id"]]
         code, _ = implementation(cut, action)
@@ -285,6 +301,12 @@ def search(root, plan, profile, spec, live=None):
         result.update(deployment=deployment, reason=reason, recommended=reason == "passed")
     if plan["version"] >= 3:
         result["decisions"] = attribution(result)
+    if hints:
+        result["experience"] = hints
+        for step in result["decisions"]:
+            if step["source"] == "local" and step["executed"] and (
+                    step["executed"] == hints.get("first") or step["executed"] != step["default"]):
+                step["source"] = "memory"
     return result
 
 
@@ -293,7 +315,10 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3) or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
+    if (plan["version"] not in (2, 3, 4)
+            or (plan["version"] == 4 and type(plan.get("memory")) is not bool)
+            or (plan["version"] < 4 and "memory" in plan)
+            or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
             or plan["agent"] not in ("local", "selection", "feedback", "cost-aware")
             or not 1 <= plan["limit"] <= 3 or plan["expected_calls"] < 1
             or len({fingerprint(plan["inputs"][k]) for k in SCENES}) != 3):
@@ -305,7 +330,17 @@ def verify(root):
     result = search(root, plan, profile, spec)
     saved = read_checkpoint(root/"region.json")
     result["elapsed_ms"] = saved["elapsed_ms"]
-    if saved["elapsed_ms"] is not None and (not valid_time(saved["elapsed_ms"]) or saved["elapsed_ms"] < result["costs"]["model_ms"]):
+    if plan["version"] >= 4:
+        result["total_ms"] = total = saved["total_ms"]
+        if (total is None) != (saved["elapsed_ms"] is None) or total is not None and (
+                not valid_time(total) or total < saved["elapsed_ms"]):
+            raise ValueError("invalid end-to-end time")
+    minimum = result["costs"]["model_ms"]
+    if plan["version"] == 4:
+        minimum += result.get("experience", {}).get("ms", 0)
+        minimum += sum(v["gpu_ms"] + v.get("settle_ms", 0) for t in result["trials"]
+                       for stage in ("local", "entry") for v in t.get(stage, {}).values())
+    if saved["elapsed_ms"] is not None and (not valid_time(saved["elapsed_ms"]) or saved["elapsed_ms"] < minimum):
         raise ValueError("invalid search time")
     if len(list(root.glob("decision-*.json"))) != len(result["calls"]) or len(list(root.glob("*/*/pairs/*.json"))) != result["used_pairs"]:
         raise ValueError("unexpected decision or measurement outside the search budget")

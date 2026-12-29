@@ -22,6 +22,93 @@ from kernelagent.runtime import inductor as engine
 from kernelagent.runtime.trials import calibrate_timing, verify_pair_record
 
 
+class ExperienceTests(unittest.TestCase):
+    def setUp(self):
+        from zipfile import ZipFile
+        from kernelagent.optimization.regions import opportunities
+
+        with ZipFile(Path(__file__).parents[2]/"portfolio/open-ops.zip") as archive:
+            self.plan, profile = (json.loads(archive.read(f"open/branch/local/{name}.json"))["result"]
+                                  for name in ("plan", "profile"))
+        self.cut = next(c for c in opportunities(self.plan,profile)[1].values() if "axis" in c["program"])
+
+    def test_semantic_identity_and_compatibility(self):
+        from kernelagent.agent.experience import match, signature
+
+        base = signature(self.plan, self.cut)
+        renamed = deepcopy(self.cut)
+        p = renamed["program"]
+        names = p["arguments"]
+        old = names[0]
+        names[0] = "other"
+        inputs = renamed["fact"]["inputs"]
+        inputs["other"] = inputs.pop(old)
+        self.assertEqual(base, signature(self.plan,renamed))
+        for key, value in [("axis",0), ("scopes",["row",*p["scopes"][1:]])]:
+            changed = dict(renamed, program=dict(p, **{key:value}))
+            self.assertIsNone(match(base,signature(self.plan,changed)))
+        for key in ("runtime","environment","timing"):
+            changed = dict(self.plan, **{key:dict(self.plan[key], version="other")})
+            self.assertIsNone(match(base,signature(changed,renamed)))
+        self.assertIsNone(match(base,signature(dict(self.plan,timing=dict(self.plan["timing"],rtol=0)),renamed)))
+        p["steps"][2][1][-1] = 1e-4
+        self.assertEqual(match(base,signature(self.plan,renamed)), "similar")
+        p["steps"][2][2] = "float16"
+        self.assertIsNone(match(base,signature(self.plan,renamed)))
+        escaped = dict(self.cut, row=dict(self.cut["row"],escapes=["a","b"]))
+        self.assertIsNone(match(base,signature(self.plan,escaped)))
+
+    def test_first_reduction_follows_renamed_input(self):
+        from kernelagent.agent.experience import signature
+
+        # The cut orders arguments by name. A rename can swap their positions.
+        program = self.cut["program"]
+        program["steps"] = [["mean", ["v1"], "float32"], ["mul", ["v2", "v0"], "float32"]]
+        program["reductions"] = [dict(operand=1, output=2, op="mean")]
+        program["scopes"] = ["feature", "element", "row", "element"]
+        original = signature(self.plan, self.cut)
+        program["arguments"].reverse()
+        program["scopes"][:2] = ["element", "feature"]
+        program["steps"][0][1] = ["v0"]
+        program["steps"][1][1] = ["v2", "v1"]
+        program["reductions"][0]["operand"] = 0
+        self.assertEqual(original, signature(self.plan, self.cut))
+
+    def test_transfer_is_advice_not_a_cached_answer(self):
+        from kernelagent.agent.experience import lookup, signature, store
+        from kernelagent.agent.regions import choose
+        import subprocess
+        import sys
+
+        plan = dict(self.plan,version=4,agent="local")
+        key = self.cut["fact"]["id"]
+        cuts = {key:self.cut}
+        old = signature(plan,self.cut)
+        old["layout"][0]["shape"] = [123]
+        record = dict(signature=old, config=dict(route="triton"), horizon=1,
+                      outcome="deployed", cost_ms=50)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/"private.db"
+            self.assertFalse(lookup(path,plan,cuts)["matches"])
+            self.assertEqual(len(store(path,[record,record])),1)
+            subprocess.run([sys.executable,"-c","from kernelagent.agent.experience import store; "
+                            "import sys; assert len(store(sys.argv[1]))==1",str(path)],check=True)
+            memory = lookup(path,plan,cuts)
+            self.assertEqual(memory["matches"][key][0]["match"],"scale")
+            first = choose(None,plan,cuts,[],[],90,False,memory=memory)
+            self.assertEqual(first,dict(id=key,route="triton"))
+            history = [dict(action=first,entry=dict(outcome="regression"))]
+            self.assertEqual(choose(None,plan,cuts,history,[],72,False,memory=memory)["route"],"native")
+            self.assertFalse(store(path,forget=fingerprint(record)))
+            negative = dict(record,outcome="correctness_failed",config=dict(route="native"))
+            store(path,[negative])
+            memory = lookup(path,plan,cuts)
+            second = choose(None,plan,cuts,[],[],90,False,memory=memory)
+            self.assertNotEqual(second["route"],"native")
+            remaining = {key:dict(self.cut,routes=["native"])}
+            self.assertEqual(choose(None,plan,remaining,[],[],90,False,memory=memory)["route"],"native")
+
+
 class DecisionTests(unittest.TestCase):
     def test_region_decision_replay_and_boundaries(self):
         from kernelagent.agent.regions import choose, validate, legal
@@ -55,6 +142,33 @@ class DecisionTests(unittest.TestCase):
             for private in ("private-secret", "final-key"):
                 self.assertNotIn(private, payload)
         self.assertNotIn("c", legal(cuts, history+[dict(action=change)], True))
+
+    def test_numbered_decision_quality_and_replay(self):
+        from kernelagent.agent.regions import choose
+
+        cuts = {"x": dict(fact=dict(id="x"), program={}, routes={"triton":"code"}, weighted=None)}
+        plan = dict(version=4, agent="feedback", limit=2, model="fake", expected_calls=100,
+                    runtime={"device":"mock"}, inputs={"selection":"secret","final":"sealed"})
+        for value, quality, valid in [
+            ({"option":2}, "missing", True),
+            (dict(option=2,risk=1), "incomplete", True),
+            (dict(option=2,risk="tail",hypothesis="x"*400), "truncated", True),
+            (dict(option=2,parent="future",outcome="passed"), "missing", False),
+            (dict(option=2,warps=7), "missing", False),
+            (dict(option=True), "missing", False),
+            (dict(option=1000), "missing", False),
+        ]:
+            with self.subTest(value=value), TemporaryDirectory() as tmp, patch(
+                    "kernelagent.agent.regions.model_settings", return_value=model_settings(planner_model="fake")), patch(
+                    "kernelagent.agent.decision.ChatBackend.complete", return_value=ModelReply(json.dumps(value), {})) as api:
+                for replay in (False, False, True):
+                    calls = []
+                    action = choose(Path(tmp), plan, cuts, [], calls, 36, replay)
+                    self.assertEqual(action["route"], "launch" if valid else "triton")
+                    self.assertEqual(calls[0]["explanation"], quality)
+                    self.assertEqual(calls[0]["status"] == "validated", valid)
+                api.assert_called_once()
+                self.assertNotRegex(json.dumps(api.call_args.args[-1]), "secret|sealed")
 
     def test_revision_requires_same_region_and_measured_parent(self):
         from kernelagent.agent.regions import attribution, decode, legal, options

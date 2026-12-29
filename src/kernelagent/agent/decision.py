@@ -52,6 +52,15 @@ def rule_policy(context: DecisionContext) -> NextAction:
     return context.eligible[0]
 
 
+def explanation(reply):
+    parts = [reply.get(k) for k in ("hypothesis","risk")]
+    if all(x is None for x in parts):
+        return "missing"
+    if not all(isinstance(x,str) and x.strip() for x in parts):
+        return "incomplete"
+    return "truncated" if any(len(x)>300 for x in parts) else "complete"
+
+
 class CallJournal:
     """Reserve an API attempt before sending it and persist the audited response."""
 
@@ -89,6 +98,8 @@ class CallJournal:
             attempted = sum(r["attempted"] for r in prior)
             record = {"turn": turn, "role": role, "model": settings[f"{role}_model"], "source": backend.source,
                       "status": "started", "attempted": True, "elapsed_ms": None, "usage": {}}
+            if settings.get("region_protocol", 0) >= 4:
+                record["explanation"] = "missing"
             if request:
                 record.update(request_sha256=request, returned=False)
             if attempted >= settings[f"{role}_calls"]:
@@ -114,6 +125,8 @@ class CallJournal:
                 else:
                     record["raw_reply"] = reply.content[:12000]
                 value = json.loads(reply.content)
+                if "explanation" in record and isinstance(value, dict):
+                    record["explanation"] = explanation(value)
                 if "options" in payload and isinstance(value, dict) and type(value.get("option")) is int:
                     record["option"] = value["option"]
                 record.update(status="validated", output=validate(value))

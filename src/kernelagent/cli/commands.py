@@ -135,7 +135,12 @@ def main() -> int:
             case "optimize":
                 from kernelagent.workbench.service import Workbench
 
-                if args.optimize_command == "discover":
+                if args.optimize_command == "memory":
+                    from kernelagent.agent.discovery import verify
+                    from kernelagent.agent.experience import observations, store
+                    records = [r for path in args.learn or () for r in observations(path, verify(path))]
+                    payload = store(args.database, records, forget=args.forget)
+                elif args.optimize_command == "discover":
                     from kernelagent.analysis.regions import parse
                     source = args.source.read_text("utf-8-sig")
                     payload, _, _, payload_lines = parse(source, args.entry, normalize=True)
@@ -143,7 +148,7 @@ def main() -> int:
                     if args.run:
                         request = dict(source=source, entry=args.entry, constraints=args.constraints,
                                        settings=load_object(args.inputs) if args.inputs else None,
-                                       agent=args.agent, limit=args.limit, pair_budget=args.pair_budget,
+                                       agent=args.agent, memory=args.memory, limit=args.limit, pair_budget=args.pair_budget,
                                        expected_calls=args.expected_calls)
                         return subprocess.run([sys.executable, "-m", "kernelagent.agent.discovery", str(args.run)],
                                               input=json.dumps(request).encode(), timeout=900).returncode

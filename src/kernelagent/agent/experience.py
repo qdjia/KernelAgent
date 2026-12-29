@@ -1,0 +1,127 @@
+"""Verified regional observations. No source, data tensors or executable payloads."""
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from time import perf_counter
+
+from kernelagent.benchmarking.pair import fingerprint
+from kernelagent.optimization.regions import opportunities
+from kernelagent.runtime.trials import read_checkpoint
+
+
+def signature(plan, cut):
+    """Canonicalize argument numbering by first use. Keep operation and operand order."""
+    p, fact = cut["program"], cut["fact"]
+    names = p["arguments"]
+    order = list(dict.fromkeys(int(v[1:]) for _, args, _ in p["steps"] for v in args
+                               if isinstance(v, str) and int(v[1:]) < len(names)))
+    positions = {original: index for index, original in enumerate(order)}
+    ids = {f"v{i}": f"v{k}" for i, k in positions.items()}
+    steps = [[op, [ids.get(x, x) for x in args], dtype] for op,args,dtype in p["steps"]]
+    tensors = [fact["inputs"][names[i]] for i in order] + [fact["output"]]
+    layout = [{k:t[k] for k in ("shape","stride","contiguous","offset","dtype")} for t in tensors]
+    aliases = {}
+    ports = [(len(t["shape"]), t["dtype"], aliases.setdefault(t["storage"],len(aliases))) for t in tensors]
+    scopes = p.get("scopes", [])
+    reductions = p.get("reductions")
+    if reductions:
+        reductions = [dict(r, operand=positions.get(r["operand"], r["operand"])) for r in reductions]
+    semantics = dict(ports=ports, axis=p.get("axis"), reductions=reductions,
+                     scopes=[scopes[i] for i in order]+scopes[len(order):] if scopes else [],
+                     output="return" if not cut["row"]["output"] else "intermediate",
+                     escapes=len(cut["row"]["escapes"]), tolerance=[plan["timing"][k] for k in ("rtol","atol")])
+    pattern = [[op,[v if isinstance(v,str) else "#" for v in args],dtype] for op,args,dtype in steps]
+    platform = fingerprint([plan["runtime"], plan["environment"], p["config"], plan["timing"], plan["version"]])
+    return dict(platform=platform, family=fingerprint([semantics,pattern]), semantics=fingerprint([semantics,steps]),
+                layout=layout, kernels=fact["kernels"], elements=fact["elements"],
+                width=p.get("visible", {}).get("width"))
+
+
+def observations(root, result):
+    """Called only on verified completed runs. A positive requires the entire deployed entry."""
+    plan = read_checkpoint(root/"plan.json")
+    profile = read_checkpoint(root/"profile.json", fingerprint(plan))
+    cuts = opportunities(plan, profile)[1]
+    source = fingerprint(result)
+    for trial in result["trials"]:
+        if "action" not in trial:
+            continue
+        action = trial["action"]
+        steps = [trial[group][scene] for scene in ("visible","selection") for group in ("local","entry")
+                 if scene in trial[group]]
+        outcome = steps[-1]["outcome"]
+        won = trial["id"] == result.get("selected")
+        if outcome == "correctness_failed" and steps[-1]["check"].get("kind") != "numeric":
+            continue
+        if not won and outcome not in ("regression","correctness_failed","not_amortized","within_noise"):
+            continue
+        yield dict(source=source, candidate=trial["id"], signature=signature(plan,cuts[action["id"]]),
+                   config={k:v for k,v in action.items() if k != "id"}, horizon=plan["expected_calls"],
+                   outcome="deployed" if won else outcome,
+                   cost_ms=round(sum(s["gpu_ms"] + s["check"].get("execution",{}).get("elapsed_ms",0)
+                                     for s in steps), 3),
+                   local=trial["local"]["visible"].get("score"),
+                   entry=min(s["score"] for s in trial["entry"].values()) if won else None)
+
+
+def store(path, records=(), *, forget=None):
+    """Explicit local import or removal. Each observation is content-addressed."""
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS experience (id TEXT PRIMARY KEY, record TEXT NOT NULL)")
+        if forget:
+            db.execute("DELETE FROM experience WHERE id=?", (forget,))
+        db.executemany("INSERT OR IGNORE INTO experience VALUES (?,?)",
+                       ((fingerprint(r),json.dumps(r)) for r in records))
+        return {key:json.loads(value) for key,value in db.execute("SELECT id,record FROM experience ORDER BY id")}
+
+
+def match(now, old):
+    if now["platform"] != old["platform"] or now["family"] != old["family"]:
+        return None
+    if now["semantics"] != old["semantics"]:
+        return "similar"
+    return "exact" if now["layout"] == old["layout"] else "scale"
+
+
+def retrieve(plan, cuts, records):
+    def distance(x, y):
+        return max(x,y)/min(x,y) if x and y else 1
+
+    for digest, record in records.items():
+        if digest != fingerprint(record):
+            raise ValueError("changed experience")
+    matches = {}
+    for key, cut in cuts.items():
+        now = signature(plan, cut)
+        for digest, record in records.items():
+            old = record["signature"]
+            kind = match(now, old)
+            if not kind:
+                continue
+            factor = max(distance(now[k], old[k]) for k in ("elements","width"))
+            outcome = record["outcome"]
+            priority = "reference"
+            if kind != "similar" and factor <= 4:
+                if outcome == "deployed" and plan["expected_calls"] >= record["horizon"]:
+                    priority = "prefer"
+                elif outcome == "correctness_failed" or kind == "exact" and (
+                        outcome == "regression" or outcome == "not_amortized" and plan["expected_calls"] <= record["horizon"]):
+                    priority = "defer"
+            matches.setdefault(key, []).append(dict(evidence=digest, match=kind, factor=factor, priority=priority,
+                config=record["config"], outcome=record["outcome"], elements=old["elements"], width=old["width"],
+                cost_ms=record["cost_ms"]))
+    for items in matches.values():
+        items.sort(key=lambda x:(x["match"]=="similar", x["factor"], x["cost_ms"], x["evidence"]))
+    return matches
+
+
+def lookup(path, plan, cuts):
+    start = perf_counter()
+    try:
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro", uri=True)) as db:
+            records = {k:json.loads(v) for k,v in db.execute("SELECT id,record FROM experience")}
+        matches = retrieve(plan,cuts,records)
+    except (sqlite3.Error, ValueError, KeyError, TypeError) as error:
+        return dict(status=type(error).__name__, matches={}, ms=(perf_counter()-start)*1000)
+    return dict(status="ok", matches=matches, ms=(perf_counter()-start)*1000)

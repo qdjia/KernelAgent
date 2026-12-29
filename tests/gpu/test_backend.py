@@ -169,8 +169,16 @@ class BackendTests(unittest.TestCase):
 
             with patch.dict("os.environ", KERNELAGENT_PLANNER_MODEL="scripted"), patch(
                     "kernelagent.agent.decision.ChatBackend.complete", side_effect=stop) as api:
-                run(root, source, agent="feedback")
-                result = run(root, source, agent="feedback")
+                from kernelagent.agent.experience import store
+                db = root/"experience.db"
+                store(db)
+                run(root, source, agent="feedback", memory=db)
+                (root/"region.json").unlink()
+                db.unlink()
+                result = run(root, source, agent="feedback", memory=db)
+                self.assertEqual(result["experience"]["status"], "ok")
+                self.assertIsNone(result["total_ms"])
+                self.assertEqual(run(root, source, agent="feedback", memory=db), result)
                 api.assert_called_once()
             self.assertEqual(result["decisions"][0]["source"], "stop")
             self.assertEqual(verify(root)["used_pairs"], 0)

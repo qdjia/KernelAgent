@@ -33,6 +33,26 @@ def show_source_form(workbench):
     st.caption("上传可信的单文件 PyTorch CUDA 推理代码。工作台会在独立进程执行该文件。")
     from kernelagent.analysis.inference import AUTO_SCHEDULE, entries, preview_inputs
 
+    runs = sorted(p.parent for p in workbench.root.glob("*/region.json"))
+    if runs:
+        from kernelagent.agent.discovery import verify
+        from kernelagent.agent.experience import observations, store
+
+        with st.expander("区域实验与跨任务经验"):
+            path = st.selectbox("选择 discover 记录", runs, index=None, format_func=lambda p:p.name)
+            if path:
+                try:
+                    result = verify(path)
+                except (ValueError, OSError) as error:
+                    st.error(str(error))
+                else:
+                    st.write("正式推荐" if result["recommended"] else "保留原实现", result["reason"])
+                    st.json({k:result[k] for k in ("experience","decisions","used_pairs") if k in result})
+                    if st.button("将已核验的观察写入本地经验库"):
+                        db = workbench.root/"experience.db"
+                        rows = store(db, observations(path,result))
+                        st.success(f"去重后共 {len(rows)} 条。下次 discover 可指定 --memory {db}")
+
     selection = st.radio("输入来源", ("上传源码与输入", "粘贴源码", *SOURCE_DEMOS), horizontal=True)
     syntax = inputs_text = entry = None
     constraints = None
