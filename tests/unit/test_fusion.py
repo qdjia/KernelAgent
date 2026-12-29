@@ -74,6 +74,33 @@ class ExperienceTests(unittest.TestCase):
         program["reductions"][0]["operand"] = 0
         self.assertEqual(original, signature(self.plan, self.cut))
 
+    def test_layout_and_conflicting_observations(self):
+        from kernelagent.agent.experience import match, retrieve, signature
+        from kernelagent.agent.regions import advice
+
+        plan = dict(self.plan,version=5)
+        base = signature(plan,self.cut)
+        dense = deepcopy(base)
+        a = dense["layout"][0]
+        a.update(shape=[32,64], stride=[64,1], contiguous=True, offset=0)
+        for fields, kind in [
+            ({}, "exact"), (dict(shape=[16,96],stride=[96,1]), "scale"),
+            (dict(offset=1), "reference"), (dict(stride=[1,32], contiguous=False), "reference"),
+            (dict(shape=[1,64]), "reference"),
+        ]:
+            changed = deepcopy(dense)
+            changed["layout"][0].update(fields)
+            self.assertEqual(match(dense,changed), kind)
+        for outcome, priority in [("correctness_failed","defer"), ("regression","reference"),
+                                  ("within_noise","reference")]:
+            rows = [dict(signature=base,config=dict(route="native"),outcome=label,horizon=1,cost_ms=ms)
+                    for label,ms in [("deployed",1),(outcome,100)]]
+            for order in (rows,rows[::-1]):
+                matches = retrieve(plan,{"a":self.cut},{fingerprint(r):r for r in order})
+                hint, = advice(matches,[dict(id="a",route="native")])
+                self.assertEqual(hint["priority"],priority)
+                self.assertTrue(hint["conflict"])
+
     def test_transfer_is_advice_not_a_cached_answer(self):
         from kernelagent.agent.experience import lookup, signature, store
         from kernelagent.agent.regions import choose
@@ -110,6 +137,64 @@ class ExperienceTests(unittest.TestCase):
 
 
 class DecisionTests(unittest.TestCase):
+    def test_effective_default_and_unexecuted_proposals(self):
+        from kernelagent.agent.regions import attribution, choose
+
+        info = dict(id="a",routes=["native","triton"])
+        cuts = {"a":dict(fact=info, program={}, routes=info["routes"], weighted=None)}
+        plan = dict(version=5,agent="feedback",limit=2,model="fake",runtime=dict(device="gpu"),expected_calls=100)
+        memory = dict(matches={"a":[dict(config=dict(route="native"),priority="defer",match="exact",
+                                       outcome="regression",elements=128,width=None,cost_ms=7)]})
+        with TemporaryDirectory() as tmp, patch("kernelagent.agent.regions.model_settings",
+                return_value=model_settings(planner_model="fake")), patch(
+                "kernelagent.agent.decision.ChatBackend.complete",return_value=ModelReply('{"option":2}',{})):
+            calls, trace = [], []
+            action = choose(Path(tmp),plan,cuts,[],calls,90,False,memory=memory,trace=trace)
+        result = dict(regions=[info],calls=calls,public=[dict(action=action,candidate="T")],selected="T")
+        row, = attribution(result,trace)
+        self.assertEqual(row["default"]["route"],"native")
+        self.assertEqual(row["effective"]["route"],"triton")
+        self.assertEqual(row["proposed"],row["executed"])
+        self.assertTrue(row["memory_changed"] and row["deployed"])
+        self.assertFalse(row["changed"])
+        skipped, = attribution(dict(result,public=[]),trace)
+        self.assertFalse(skipped["changed"] or skipped["deployed"])
+
+    def test_adaptive_citations_fallback_and_recovery(self):
+        from kernelagent.agent.regions import choose, attribution
+
+        info = dict(id="a",routes=["triton","inductor"])
+        cuts = {"a":dict(fact=info, program={},routes=info["routes"],weighted=None)}
+        plan = dict(version=5,agent="adaptive",limit=2,model="fake",runtime=dict(device="gpu"),
+                    timing=dict(rounds=3),expected_calls=100,inputs=dict(selection="secret",final="private"))
+        prior = dict(action=dict(id="a",route="triton"),candidate="parent",gpu_ms=1,
+                     local=dict(outcome="regression",speedup=.9))
+        good = dict(option=2,evidence="E1")
+        for reply in (good, dict(good,evidence="E3"), dict(good,evidence="selection"),
+                      dict(good,parent="missing"), dict(good,speedup=99),dict(good,option=999),
+                      dict(good,option=0),None):
+            with self.subTest(reply=reply), TemporaryDirectory() as tmp, patch(
+                    "kernelagent.agent.regions.model_settings",return_value=model_settings(planner_model="fake")), patch(
+                    "kernelagent.agent.decision.ChatBackend.complete",return_value=ModelReply(json.dumps(reply),{}),
+                    side_effect=ModelFailure("timeout") if reply is None else None) as api:
+                for replay in (False,False,True):
+                    calls, trace = [], []
+                    choose(Path(tmp),plan,cuts,[],calls,90,replay,trace=trace)
+                    action = choose(Path(tmp),plan,cuts,[prior],calls,81,replay,trace=trace)
+                    stages = [prior] + ([] if action["route"]=="stop" else [dict(action=action,candidate="T")])
+                    row = attribution(dict(regions=[info],public=stages,calls=calls),trace)[-1]
+                    self.assertEqual(row["changed"],reply==good)
+                    self.assertNotEqual(action,prior["action"])
+                    if reply == good:
+                        self.assertEqual((action["route"],row["parent"]),("launch","parent"))
+                    elif action["route"]!="stop":
+                        self.assertEqual(row["source"],"fallback")
+                        self.assertEqual(action,row["effective"])
+                api.assert_called_once()
+                request = api.call_args.args[-1]
+                self.assertNotRegex(json.dumps(request),"secret|private")
+                self.assertNotIn(prior["action"],request["options"].values())
+
     def test_region_decision_replay_and_boundaries(self):
         from kernelagent.agent.regions import choose, validate, legal
 

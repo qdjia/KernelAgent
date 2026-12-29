@@ -8,7 +8,7 @@ from time import perf_counter
 from kernelagent.agent import experience
 from kernelagent.agent.decision import call_metrics
 from kernelagent.agent.model_api import model_settings
-from kernelagent.agent.regions import attribution, choose
+from kernelagent.agent.regions import OFFLINE, attribution, choose
 from kernelagent.agent.search import baseline_drift
 from kernelagent.analysis import regions
 from kernelagent.analysis.graph import valid_time
@@ -48,17 +48,17 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
             if len({fingerprint(v) for v in metadata.values()}) != 3:
                 raise ValueError("independent samples required")
             unit = 3*timing["rounds"]
-            version = read_checkpoint(root/"plan.json")["version"] if (root/"plan.json").is_file() else 4
+            version = read_checkpoint(root/"plan.json")["version"] if (root/"plan.json").is_file() else 5
             plan = dict(version=version, source=source, entry=spec["entry"], runtime=sysinfo(), timing=timing,
                         environment=inductor.environment(), inputs=metadata, origin=origin, agent=agent,
                         expected_calls=expected_calls, compiler=dict(expected_calls=expected_calls), contract=22,
-                        model=model_settings("planner")["planner_model"] if agent != "local" else None,
+                        model=model_settings("planner")["planner_model"] if agent not in OFFLINE else None,
                         limit=limit, budget=pair_budget if pair_budget is not None else unit*(4*limit+2))
             if version >= 4:
                 plan["memory"] = memory is not None
             if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
                 raise ValueError(f"expected 1..3 candidates, positive horizon and at least {unit} pairs")
-            if agent != "local" and not plan["model"]:
+            if agent not in OFFLINE and not plan["model"]:
                 raise ValueError("provide the authorized planner using uv run --env-file .env")
             if fingerprint(cached(root/"plan.json", fingerprint(plan), lambda: plan)[0]) != fingerprint(plan):
                 raise ValueError("stored plan differs")
@@ -83,10 +83,12 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
 
             profile, profile_reused = cached(root/"profile.json", fingerprint(plan), trace)
         started = perf_counter()
-        result = search(root, plan, profile, spec, (baseline, inputs), memory)
+        result = search(root, plan, profile, spec, (baseline, inputs), memory, begin=begin)
         result["elapsed_ms"] = None if profile_reused else (perf_counter()-started)*1000
         if version >= 4:
             result["total_ms"] = None if profile_reused else (perf_counter()-begin)*1000
+            if version >= 5 and profile_reused:
+                result["first_correct_ms"] = None
         cached(root/"region.json", fingerprint(result), lambda: result)
     return verify(root)
 
@@ -120,12 +122,19 @@ def boundary(root, cut, inputs, context):
     return {c["name"]:c for c in cases}, values
 
 
-def evidence(result):
+def evidence(result, version):
     public = {k:result[k] for k in ("outcome", "gpu_ms", "pairs")}
     check = result["check"]
     public.update({k:check[k] for k in ("passed", "kind", "max_abs_error") if k in check})
     if "execution" in check:
         public.update({k:check["execution"][k] for k in ("kernels", "elapsed_ms", "actual")})
+    if version >= 5:
+        if check.get("kind") == "numeric":
+            public["error_summary"] = [line[:140] for line in check["reason"].splitlines()
+                                       if line.startswith(("Mismatched elements:", "Greatest absolute difference:"))]
+        if "execution" in check:
+            public.update({k:v for k,v in check["execution"].items()
+                           if k in ("block","num_warps","jit_ms","graphs","failure")})
     if "stats" in result:
         public.update({k:result["stats"][k] for k in ("baseline_ms","candidate_ms","speedup","threshold_ms")})
     return public
@@ -147,7 +156,7 @@ def independent(a, b, graph):
     return True
 
 
-def search(root, plan, profile, spec, live=None, memory=None):
+def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
     rows, cuts, text = opportunities(plan, profile)
     baseline, inputs = live or (None, None)
     replay = not live
@@ -163,9 +172,11 @@ def search(root, plan, profile, spec, live=None, memory=None):
         hints = dict(snapshot)
     unit = plan["timing"]["rounds"]*3
     remaining = plan["budget"]
+    trace = [] if plan["version"] >= 5 else None
     calls, history, trials = [], [], []
     boundaries, drift, patches = {}, {}, {}
     blocked = False
+    first_correct = None
 
     def test(t, phase, scene):
         with execution_lock(GPU) if live else nullcontext():
@@ -220,9 +231,11 @@ def search(root, plan, profile, spec, live=None, memory=None):
         if remaining-reserved < unit:
             stop = "pair_budget"
             break
-        action = choose(root, plan, cuts, history, calls, remaining-reserved, replay, memory=hints)
+        action = choose(root, plan, cuts, history, calls, remaining-reserved, replay, memory=hints, trace=trace)
         if not action or action["route"] == "stop":
             stop = "agent_stop" if action else "no_more_routes"
+            if trace and trace[-1]["reason"] in ("visible_entry_passed","cannot_validate_entry"):
+                stop = trace[-1]["reason"]
             if hints and hints.get("early_stop"):
                 stop = "retested_entry_passed"
             break
@@ -236,12 +249,14 @@ def search(root, plan, profile, spec, live=None, memory=None):
         trial = dict(id=key, parent=parent, action=action, local={}, entry={})
         trials.append(trial)
         local_gain = test(trial, "local", "visible")
-        record = evidence(trial["local"]["visible"])
+        if begin is not None and first_correct is None and trial["local"]["visible"]["check"]["passed"]:
+            first_correct = (perf_counter()-begin)*1000
+        record = evidence(trial["local"]["visible"], plan["version"])
         if local_gain and not blocked and remaining-reserved >= 3*unit and join(trial, [action]):
             reserved += 2*unit
         public = dict(action=action, candidate=key, local=record, gpu_ms=record["gpu_ms"])
         if trial["entry"]:
-            public["entry"] = evidence(trial["entry"]["visible"])
+            public["entry"] = evidence(trial["entry"]["visible"], plan["version"])
             public["gpu_ms"] += public["entry"]["gpu_ms"]
         history.append(public)
         if blocked:
@@ -253,7 +268,8 @@ def search(root, plan, profile, spec, live=None, memory=None):
 
     promising = [t for t in trials if passed(t["entry"].get("visible", {}))]
     # At most one joint experiment, on disjoint dataflows with independent local gains.
-    if not blocked and stop != "agent_stop" and remaining-reserved >= 2*unit:
+    if (not blocked and stop != "agent_stop" and remaining-reserved >= 2*unit
+            and (trace is None or len(trials) < plan["limit"] and stop == "no_more_routes")):
         gains = [t for t in trials if passed(t["local"]["visible"]) and t["entry"]]
         if gains:
             a = gains[0]
@@ -299,10 +315,13 @@ def search(root, plan, profile, spec, live=None, memory=None):
             program.patch(root, plan["source"], patches[winner["id"]], replay)
             result["selected"] = winner["id"]
         result.update(deployment=deployment, reason=reason, recommended=reason == "passed")
+    if trace is not None:
+        result["first_correct_ms"] = first_correct
     if plan["version"] >= 3:
-        result["decisions"] = attribution(result)
+        result["decisions"] = attribution(result, trace)
     if hints:
         result["experience"] = hints
+    if hints and trace is None:
         for step in result["decisions"]:
             if step["source"] == "local" and step["executed"] and (
                     step["executed"] == hints.get("first") or step["executed"] != step["default"]):
@@ -315,11 +334,13 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3, 4)
-            or (plan["version"] == 4 and type(plan.get("memory")) is not bool)
+    if (plan["version"] not in (2, 3, 4, 5)
+            or (plan["version"] >= 4 and type(plan.get("memory")) is not bool)
             or (plan["version"] < 4 and "memory" in plan)
             or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
-            or plan["agent"] not in ("local", "selection", "feedback", "cost-aware")
+            or plan["agent"] not in (*OFFLINE, "selection", "feedback", "cost-aware", "adaptive")
+            or plan["version"] < 5 and plan["agent"] in ("adaptive", "early", "grid")
+            or plan["version"] >= 5 and ((plan["agent"] in OFFLINE) != (plan["model"] is None))
             or not 1 <= plan["limit"] <= 3 or plan["expected_calls"] < 1
             or len({fingerprint(plan["inputs"][k]) for k in SCENES}) != 3):
         raise ValueError("unknown region protocol")
@@ -335,8 +356,14 @@ def verify(root):
         if (total is None) != (saved["elapsed_ms"] is None) or total is not None and (
                 not valid_time(total) or total < saved["elapsed_ms"]):
             raise ValueError("invalid end-to-end time")
+    if plan["version"] >= 5:
+        first = result["first_correct_ms"] = saved["first_correct_ms"]
+        passed = next((t for t in result["public"] if t["local"]["passed"]), None)
+        if ((first is not None) != (total is not None and passed is not None)
+                or first is not None and (not valid_time(first) or not passed["local"]["gpu_ms"] <= first <= total)):
+            raise ValueError("invalid time to first correct local trial")
     minimum = result["costs"]["model_ms"]
-    if plan["version"] == 4:
+    if plan["version"] >= 4:
         minimum += result.get("experience", {}).get("ms", 0)
         minimum += sum(v["gpu_ms"] + v.get("settle_ms", 0) for t in result["trials"]
                        for stage in ("local", "entry") for v in t.get(stage, {}).values())

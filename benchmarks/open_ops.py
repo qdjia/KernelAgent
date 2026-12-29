@@ -166,8 +166,10 @@ def metrics(r):
     winner = next((a for a in actions if a["candidate"] and a["candidate"] == r.get("selected")), {})
     costs = r["costs"]
     novel = {a["candidate"] for a in actions if a["source"] == "generated"}
-    return dict(tasks=1, supported=1, changed=int(any(a["changed"] for a in actions)),
-                changed_wins=int(winner.get("changed",False)),
+    # Older memory runs only sealed the pre-memory default. Its counterfactual is unknown.
+    unknown = "experience" in r and any("effective" not in a and "legal" in a for a in actions)
+    return dict(tasks=1, supported=1, changed=int(not unknown and any(a["changed"] for a in actions)),
+                attribution_unknown=int(unknown), changed_wins=int(not unknown and winner.get("changed",False)),
                 direct_wins=int(winner.get("source") in ("generated","selected")),
                 fallback_wins=int(winner.get("source") == "fallback"),
                 revision_wins=int(winner.get("relation") == "revision"),
@@ -202,8 +204,12 @@ def deployment(target, r, counts, calls):
         return 1.0, None
     trial = next(t for t in r["trials"] if t["id"] == r["selected"])
     costs = entry_costs(trial, r["deployment"], calls)
+    counts["steady_min"] = min(s["stats"]["speedup"] for s in trial["entry"].values())
+    counts["startup_ms"] = max(c["extra_ms"] for c in costs.values())
     payback = None
     if r.get("total_ms") is not None:
+        counts["net_ms"] = min(c["baseline_total_ms"] - c["candidate_total_ms"]
+                               for c in costs.values()) - r["total_ms"]
         payback = max(floor((r["total_ms"] + costs[k]["extra_ms"]) /
                       (s["stats"]["baseline_ms"] - s["stats"]["candidate_ms"])) + 1
                       for k,s in trial["entry"].items())
@@ -236,6 +242,9 @@ def study(root, assets=None, live=False, split=None):
         model = model_settings("planner")["planner_model"]
         if not model or cached(model_path, fingerprint(design), lambda: model)[0] != model:
             raise ValueError("missing or changed planner")
+    if not model_path.exists() and any((root/n/m).exists() for n in ONLINE
+                                        for m in ("feedback","fixed","selection")):
+        raise ValueError("model manifest missing from online study")
     online = live or (not assets and model_path.exists())
     if online:
         model = read_checkpoint(model_path, fingerprint(design))

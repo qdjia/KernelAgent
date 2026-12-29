@@ -32,7 +32,9 @@ def signature(plan, cut):
                      output="return" if not cut["row"]["output"] else "intermediate",
                      escapes=len(cut["row"]["escapes"]), tolerance=[plan["timing"][k] for k in ("rtol","atol")])
     pattern = [[op,[v if isinstance(v,str) else "#" for v in args],dtype] for op,args,dtype in steps]
-    platform = fingerprint([plan["runtime"], plan["environment"], p["config"], plan["timing"], plan["version"]])
+    # v5 changes scheduling only. Code generation and timing match v4.
+    contract = 4 if plan["version"] == 5 else plan["version"]
+    platform = fingerprint([plan["runtime"], plan["environment"], p["config"], plan["timing"], contract])
     return dict(platform=platform, family=fingerprint([semantics,pattern]), semantics=fingerprint([semantics,steps]),
                 layout=layout, kernels=fact["kernels"], elements=fact["elements"],
                 width=p.get("visible", {}).get("width"))
@@ -76,12 +78,24 @@ def store(path, records=(), *, forget=None):
         return {key:json.loads(value) for key,value in db.execute("SELECT id,record FROM experience ORDER BY id")}
 
 
-def match(now, old):
+def match(now, old, *, legacy=False):
     if now["platform"] != old["platform"] or now["family"] != old["family"]:
         return None
     if now["semantics"] != old["semantics"]:
         return "similar"
-    return "exact" if now["layout"] == old["layout"] else "scale"
+    if now["layout"] == old["layout"]:
+        return "exact"
+    if legacy:
+        return "scale"
+    # Only dense layouts scale predictably. Don't extrapolate strided view contracts.
+    for a, b in zip(now["layout"], old["layout"], strict=True):
+        if a == b:
+            continue
+        if (a["offset"] != b["offset"] or not a["contiguous"] or not b["contiguous"]
+                or a["shape"] == b["shape"] or a["dtype"] != b["dtype"]
+                or [d == 1 for d in a["shape"]] != [d == 1 for d in b["shape"]]):
+            return "reference"
+    return "scale"
 
 
 def retrieve(plan, cuts, records):
@@ -96,13 +110,13 @@ def retrieve(plan, cuts, records):
         now = signature(plan, cut)
         for digest, record in records.items():
             old = record["signature"]
-            kind = match(now, old)
+            kind = match(now, old, legacy=plan["version"] < 5)
             if not kind:
                 continue
             factor = max(distance(now[k], old[k]) for k in ("elements","width"))
             outcome = record["outcome"]
             priority = "reference"
-            if kind != "similar" and factor <= 4:
+            if kind in ("exact", "scale") and factor <= 4:
                 if outcome == "deployed" and plan["expected_calls"] >= record["horizon"]:
                     priority = "prefer"
                 elif outcome == "correctness_failed" or kind == "exact" and (
@@ -112,6 +126,25 @@ def retrieve(plan, cuts, records):
                 config=record["config"], outcome=record["outcome"], elements=old["elements"], width=old["width"],
                 cost_ms=record["cost_ms"]))
     for items in matches.values():
+        if plan["version"] >= 5:
+            # Resolve before ranking: neither recency, cost nor SQLite ordering breaks ties.
+            configs = {}
+            for h in items:
+                if h["match"] in ("exact", "scale") and h["factor"] <= 4:
+                    configs.setdefault(fingerprint(h["config"]), []).append(h)
+            for group in configs.values():
+                outcomes = {h["outcome"] for h in group}
+                if "correctness_failed" in outcomes:
+                    priority = "defer"
+                elif len(outcomes) > 1:
+                    priority = "reference"
+                else:
+                    continue
+                for h in group:
+                    h.update(priority=priority, conflict=len(outcomes) > 1)
+            items.sort(key=lambda h: (h["priority"] == "reference", h["match"] != "exact",
+                                      h["factor"], h["evidence"]))
+            continue
         items.sort(key=lambda x:(x["match"]=="similar", x["factor"], x["cost_ms"], x["evidence"]))
     return matches
 

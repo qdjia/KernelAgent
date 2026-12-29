@@ -93,6 +93,9 @@ def transfer(root, assets, live):
             raise ValueError("changed experiment")
     if live and not (root/"model.json").exists() and any((root/name).exists() for name in d["order"]):
         raise ValueError("start a fresh directory to preserve the four-arm rotation")
+    protocol = dict(design=fingerprint(d), arms=list(ARMS if live else ARMS[:2]),
+                    model=model_settings("planner")["planner_model"] if live else None)
+    cached(root/"protocol.json", fingerprint(protocol), lambda:protocol)
     for name in d["dev"]:
         execute(root/name, d["tasks"][name], "local", assets)
     execute(root/"numeric-dev", numeric()["numeric-dev"], "local", assets)
@@ -118,12 +121,12 @@ def transfer(root, assets, live):
                     raise RuntimeError("three consecutive service failures")
 
 
-def check_task(path, task, arm, model, records):
+def check_task(path, task, arm, model, records, *, version=4, mode=None):
     plan = read_checkpoint(path/"plan.json")
     use = arm in ("memory","combined")
     online = arm in ARMS[2:]
-    if (plan["source"] != task["source"] or plan["version"] != 4 or plan["memory"] != use
-            or plan["agent"] != ("feedback" if online else "local")
+    if (plan["source"] != task["source"] or plan["version"] != version or plan["memory"] != use
+            or plan["agent"] != (mode or ("feedback" if online else "local"))
             or plan["model"] != (model if online else None)
             or plan["limit"] != task["slots"] or plan["budget"] != task["pairs"]
             or plan["timing"] != TIMING or plan["expected_calls"] != 100000):
@@ -132,7 +135,7 @@ def check_task(path, task, arm, model, records):
     if task["cases"]:
         if [*origin["scenarios"], origin["final"]] != task["cases"]:
             raise ValueError("input protocol changed")
-    elif "revision" in origin:
+    elif task["upstream"].startswith("SmolLM2"):
         if origin["layer"] != task.get("layer",6) or not task["upstream"].endswith(origin["revision"]):
             raise ValueError("model or layer changed")
     elif origin["model"] != "ResNet18":
@@ -152,12 +155,27 @@ def summarize(root):
     d = design()
     if d != read_checkpoint(root/"design.json") or numeric() != read_checkpoint(root/"numeric.json"):
         raise ValueError("changed experiment")
-    model = read_checkpoint(root/"model.json",fingerprint(d)) if (root/"model.json").exists() else None
+    # The released v4 study was four-arm. Never infer a smaller protocol from missing files.
+    explicit = (root/"protocol.json").exists()
+    protocol = read_checkpoint(root/"protocol.json") if explicit else None
+    local = explicit and protocol["arms"] == list(ARMS[:2])
+    if local and ((root/"model.json").exists() or any((root/t/a).exists() for t in d["order"] for a in ARMS[2:])):
+        raise ValueError("model arms present in local-only study")
+    model = None if local else read_checkpoint(root/"model.json",fingerprint(d))
+    expected = dict(design=fingerprint(d), arms=list(ARMS[:2] if local else ARMS), model=model)
+    if (not local and not model) or (explicit and protocol != expected):
+        raise ValueError("study protocol mismatch")
     records = snapshot(root)
     tasks = d["tasks"] | numeric()
     totals, ratios = {}, {}
     order = {n:("dev",) for n in d["dev"]+["numeric-dev"]}
     order.update(d["order"], **{"numeric-test":ARMS[:2]})
+    folders = {name if arm == "dev" else f"{name}/{arm}" for name, arms in order.items()
+               for arm in arms if model or arm not in ARMS[2:]}
+    actual = {p.parent.relative_to(root).as_posix() for p in root.rglob("region.json")
+              if p.relative_to(root).parts[0] in order}
+    if actual != folders:
+        raise ValueError("incomplete or duplicate transfer arms")
     print("planner",model,"snapshot",fingerprint(records),Counter(v["outcome"] for v in records.values()))
     for name, arms in order.items():
         task = tasks[name]
@@ -166,7 +184,7 @@ def summarize(root):
             if not model and arm in ARMS[2:]:
                 continue
             path = root/name if arm == "dev" else root/name/arm
-            r,bound = check_task(path,task,arm,model,records)
+            r,bound = check_task(path,task,arm,model,records, version=5 if explicit else 4)
             common = common or bound
             if common != bound:
                 raise ValueError("different execution or inputs between arms")
