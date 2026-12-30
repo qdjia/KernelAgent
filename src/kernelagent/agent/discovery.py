@@ -12,6 +12,7 @@ from kernelagent.agent.regions import OFFLINE, attribution, choose
 from kernelagent.agent.search import baseline_drift
 from kernelagent.analysis import regions
 from kernelagent.analysis.graph import valid_time
+from kernelagent.benchmarking import reliability
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.optimization.regions import implementation, opportunities, splice
 from kernelagent.runtime import inductor, program
@@ -25,7 +26,7 @@ SCENES = ("visible", "selection", "final")
 
 
 def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
-        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None):
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=7):
     begin = perf_counter()
     import torch
 
@@ -48,12 +49,18 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
             if len({fingerprint(v) for v in metadata.values()}) != 3:
                 raise ValueError("independent samples required")
             unit = 3*timing["rounds"]
-            version = read_checkpoint(root/"plan.json")["version"] if (root/"plan.json").is_file() else 5
+            version = read_checkpoint(root/"plan.json")["version"] if (root/"plan.json").is_file() else version
             plan = dict(version=version, source=source, entry=spec["entry"], runtime=sysinfo(), timing=timing,
                         environment=inductor.environment(), inputs=metadata, origin=origin, agent=agent,
                         expected_calls=expected_calls, compiler=dict(expected_calls=expected_calls), contract=22,
                         model=model_settings("planner")["planner_model"] if agent not in OFFLINE else None,
                         limit=limit, budget=pair_budget if pair_budget is not None else unit*(4*limit+2))
+            if version >= 7:
+                plan["measurement"] = reliability.POLICY
+                if pair_budget is None:
+                    plan["budget"] = 2 + unit * (1 + reliability.POLICY["repeats"]) * (4 * limit + 2)
+                if plan["budget"] < 2 + unit * (1 + reliability.POLICY["repeats"]):
+                    raise ValueError("reserve two calibration pairs and one complete comparison with retry")
             if version >= 4:
                 plan["memory"] = memory is not None
             if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
@@ -172,6 +179,15 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         hints = dict(snapshot)
     unit = plan["timing"]["rounds"]*3
     remaining = plan["budget"]
+    reliable = plan["version"] >= 7
+    if reliable:
+        if plan["measurement"] != reliability.POLICY:
+            raise ValueError("unknown measurement protocol")
+        with execution_lock(GPU) if live else nullcontext():
+            pilot = reliability.calibrate(root, plan, (baseline, inputs["visible"]) if live else None)
+        remaining -= pilot["pairs"]
+        unit *= 1 + reliability.POLICY["repeats"]
+        plan = dict(plan, timing=dict(plan["timing"], block_size=pilot["block"]), pilot=pilot, context=context)
     trace = [] if plan["version"] >= 5 else None
     calls, history, trials = [], [], []
     boundaries, drift, patches = {}, {}, {}
@@ -195,7 +211,7 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
             cut = cuts[key]
             scope = key
             code, kernel = implementation(cut, action)
-            compiled = action["route"] in ("inductor", "triton", "launch")
+            compiled = bool(kernel) or action["route"] == "inductor"
             program.artifact(folder/"candidate.py", code, replay)
             source = cut["fact"]["expression"]
             if key not in boundaries:
@@ -209,20 +225,29 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
             case = dict(args=plan["inputs"][scene])
             if live:
                 current = (baseline, program.entry(root/t["id"]/"experiment.py", spec), inputs[scene])
-        result, measurements = program.compare(folder, scene, plan, dict(folder_id, inputs=fingerprint(case)),
-                                               case, current, kernel=kernel, compiled=compiled)
+        group = drift.setdefault(scope, [])
+        if reliable:
+            local = dict(case=case, kernel=kernel, compiled=compiled) if phase == "local" else None
+            row = reliability.compare(folder, plan, scene, scope, t["id"], current, local=local, observations=group)
+            attempts = row.pop("attempts")
+            result = dict(attempts[0], **row, retries=attempts[1:])
+        else:
+            result, measurements = program.compare(folder, scene, plan, dict(folder_id, inputs=fingerprint(case)),
+                                                   case, current, kernel=kernel, compiled=compiled)
+            group.append(dict(measurements=measurements))
         t[phase][scene] = result
         remaining -= result["pairs"]
-        group = drift.setdefault(scope, [])
-        group.append(dict(measurements=measurements))
         blocked |= baseline_drift(group) or result["outcome"] == "measurement_path_changed"
-        return result["outcome"] == "passed"
+        return passed(result)
 
     def join(t, actions):
         code = splice(text, [(cuts[a["id"]],a) for a in actions])
         patches[t["id"]] = code
         program.patch(root/t["id"], plan["source"], code, replay)
         return test(t, "entry", "visible")
+
+    def passed(record):
+        return record.get("outcome") == ("confirmed_improvement" if reliable else "passed")
 
     stop = "candidate_limit"
     # Reserve Selection for every promising path before offering another Visible experiment.
@@ -262,9 +287,6 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         if blocked:
             stop = "global_instability"
             break
-
-    def passed(record):
-        return record.get("outcome") == "passed"
 
     promising = [t for t in trials if passed(t["entry"].get("visible", {}))]
     # At most one joint experiment, on disjoint dataflows with independent local gains.
@@ -306,6 +328,8 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
     result = dict(identity=context, hotspots=rows, regions=[c["fact"] for c in cuts.values()], stop=stop, trials=trials,
                   recommended=False, calls=calls, costs=call_metrics(calls), used_pairs=plan["budget"]-remaining,
                   public=history, reason="global_instability" if blocked else "no_confirmed_entry")
+    if reliable:
+        result["pilot"] = pilot
     if winners and not blocked:
         winner = max(winners, key=lambda t:min(r["score"] for r in t["entry"].values()))
         # Only copy a deployment into the public root after independent validation.
@@ -334,7 +358,7 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3, 4, 5)
+    if (plan["version"] not in (2, 3, 4, 5, 6, 7)
             or (plan["version"] >= 4 and type(plan.get("memory")) is not bool)
             or (plan["version"] < 4 and "memory" in plan)
             or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
@@ -367,9 +391,11 @@ def verify(root):
         minimum += result.get("experience", {}).get("ms", 0)
         minimum += sum(v["gpu_ms"] + v.get("settle_ms", 0) for t in result["trials"]
                        for stage in ("local", "entry") for v in t.get(stage, {}).values())
+    if plan["version"] >= 7:
+        minimum += result["pilot"]["gpu_ms"]
     if saved["elapsed_ms"] is not None and (not valid_time(saved["elapsed_ms"]) or saved["elapsed_ms"] < minimum):
         raise ValueError("invalid search time")
-    if len(list(root.glob("decision-*.json"))) != len(result["calls"]) or len(list(root.glob("*/*/pairs/*.json"))) != result["used_pairs"]:
+    if len(list(root.glob("decision-*.json"))) != len(result["calls"]) or len(list(root.rglob("pairs/*.json"))) != result["used_pairs"]:
         raise ValueError("unexpected decision or measurement outside the search budget")
     if not result["recommended"] and any((root/name).exists() for name in ("experiment.py", "experiment.diff")):
         raise ValueError("unverified entry exposed as a deployment")
@@ -396,7 +422,8 @@ def rebuild(root, captured=None):
     if {k:program.metadata(v) for k,v in inputs.items()} != plan["inputs"]:
         raise ValueError("different deployment inputs")
     spec = regions.parse(plan["source"], plan["entry"], normalize=True)[0]
-    request = dict(identity=result["deployment"]["identity"], spec=spec, timing=plan["timing"], runtime=plan["runtime"])
+    timing = dict(plan["timing"], block_size=result["pilot"]["block"]) if "pilot" in result else plan["timing"]
+    request = dict(identity=result["deployment"]["identity"], spec=spec, timing=timing, runtime=plan["runtime"])
     confirmation = program.independent_process(root, request, inputs)
     if "failure" not in confirmation and not all(c["passed"] for c in confirmation["checks"].values()):
         return dict(failure="validation", checks=confirmation["checks"])

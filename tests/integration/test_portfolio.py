@@ -87,3 +87,133 @@ class PortfolioTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Use a short root"):
                 check_output_path(output)
             self.assertFalse(output.parent.exists())
+
+    def test_rebuild_vetoes_every_deployment_credit(self):
+        import json
+        from zipfile import ZipFile
+        from benchmarks.open_ops import deployment, metrics
+        from kernelagent.runtime.trials import cached
+        from kernelagent.benchmarking.pair import fingerprint
+
+        with ZipFile("portfolio/adaptive.zip") as z:
+            r = json.loads(z.read("energy/combined/region.json"))["result"]
+        self.assertTrue(r["recommended"])
+        checks = dict(r["deployment"]["checks"], final=dict(passed=False,kind="numeric",reason="mismatch"))
+        for reply in (dict(failure="timeout"), dict(failure="unavailable"), dict(failure="semantic"),
+                      dict(failure="validation", checks=checks)):
+            with self.subTest(failure=reply["failure"]), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                cached(path/"recheck.json",fingerprint(r),lambda:reply)
+                counts = metrics(r)
+                self.assertEqual(deployment(path,r,counts,100000),(1.,None))
+                self.assertFalse(any(v for k,v in counts.items() if k.endswith("_wins") or k=="rebuilt"))
+
+    def test_shared_release_and_replay_boundaries(self):
+        from benchmarks import counterfactual as cf
+        from kernelagent.runtime.trials import read_checkpoint
+        from zipfile import ZipFile
+        from unittest.mock import patch
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/counterfactual.zip") as z:
+            root = Path(tmp)
+            z.extractall(root)
+            with contextlib.redirect_stdout(io.StringIO()), patch(
+                    "kernelagent.agent.decision.ChatBackend.complete",side_effect=AssertionError):
+                rows = cf.study(root)
+                self.assertEqual(len(rows),8)
+                self.assertFalse(rows["energy"]["agent"]["unique"])
+                self.assertFalse(rows["energy"]["agent"]["counterfactual_win"])
+                self.assertEqual(rows["rms"]["early"]["winner"],rows["rms"]["agent"]["winner"])
+                self.assertFalse(rows["gate"]["agent"]["changed"])
+                self.assertGreater(rows["gate"]["agent"]["cost"],rows["gate"]["local"]["cost"])
+                from kernelagent.evidence.portfolio import sha256
+                for name in ("extra/plan.json", "decision-20.json"):
+                    target = root/name
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_text("{}")
+                    with (root/"SHA256SUMS").open("a") as manifest:
+                        manifest.write(f"{sha256(target)}  {name}\n")
+                with self.assertRaisesRegex(ValueError,"undeclared experiment"):
+                    cf.study(root)
+                (root/"SHA256SUMS").unlink()
+                with self.assertRaises(FileNotFoundError):
+                    cf.study(root)
+                file = root/"energy/state.json"
+                value = read_checkpoint(file)
+                value["remaining"] += 1
+                file.unlink()
+                cf.seal(file,value,True)
+                with self.assertRaisesRegex(ValueError,"state.json"):
+                    cf.proposals(root,read_checkpoint(root/"protocol.json"),cf.adaptive.development(),False)
+
+    def test_synthesis_replays_without_gpu_or_model_and_keeps_dispatch_veto(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from zipfile import ZipFile
+
+        from benchmarks import counterfactual as cf
+
+        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/synthesis.zip") as z:
+            root = Path(tmp)
+            z.extractall(root)
+            with contextlib.redirect_stdout(io.StringIO()), patch(
+                    "kernelagent.agent.decision.ChatBackend.complete", side_effect=AssertionError):
+                rows = cf.study(root)
+            self.assertEqual(set(rows), {"gemma", "prenorm", "swiglu"})
+            for task in rows.values():
+                self.assertEqual(set(task), set(cf.ARMS))
+                for row in task.values():
+                    self.assertIsNone(row["winner"])
+                    self.assertIsNone(row["full_payback"])
+                    self.assertEqual(row["delivery_ms"], row["cost"])
+            self.assertGreater(rows["gemma"]["agent"]["pairs"], rows["gemma"]["early"]["pairs"])
+
+    def test_restart_across_visible_selection_and_independent_rebuild(self):
+        from unittest.mock import patch
+        from zipfile import ZipFile
+        from benchmarks import counterfactual as cf
+        from kernelagent.runtime import trials
+
+        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/counterfactual.zip") as z:
+            root=Path(tmp)
+            for name in z.namelist():
+                if name.startswith("layer/") or name in ("decisions.json","protocol.json"):
+                    z.extract(name,root)
+            protocol=cf.read_checkpoint(root/"protocol.json")
+            policies=cf.read_checkpoint(root/"decisions.json")["layer"]["policies"]
+            path=root/"layer"
+            state=cf.prepare(path,protocol["tasks"]["layer"],protocol,None)
+            selection=path/"selection.json"
+            visible=path/"state.json"
+            for receipt in (visible,selection):
+                original=receipt.read_bytes()
+                receipt.unlink()
+                with self.assertRaisesRegex(ValueError, receipt.name):
+                    cf.evaluate(path,state,policies)
+                receipt.write_bytes(original)
+            state=cf.prepare(path,protocol["tasks"]["layer"],protocol,None)
+            data=cf.evaluate(path,state,policies)
+            key=next(iter(data))
+            file=path/key/"recheck.json"
+            reply=trials.load_object(file)["result"]
+            file.unlink()
+            (file.parent/"recheck-wall.json").unlink()
+            state["inputs"]=True
+            save=trials.save_result
+            def interrupt(path, value):
+                save(path,value)
+                if path==file:
+                    raise InterruptedError
+
+            with patch.object(cf.program,"independent_process",return_value=reply) as process:
+                with patch.object(trials,"save_result",interrupt), self.assertRaises(InterruptedError):
+                    cf.deploy(path,state,key,data[key])
+                result=cf.deploy(path,state,key,data[key])
+                self.assertEqual(process.call_count,1)
+                self.assertTrue(result["verified"])
+                self.assertIsNone(result["recheck_ms"])
+                self.assertIsNone(cf.delivery(result,10)["delivery_ms"])
+                self.assertEqual(result,cf.deploy(path,dict(state,inputs=None),key,data[key]))

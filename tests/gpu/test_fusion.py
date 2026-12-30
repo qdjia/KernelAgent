@@ -100,6 +100,33 @@ def worker(root, uid, stage):
 
 @unittest.skipUnless(torch.cuda.is_available() and find_spec("triton"), "CUDA and Triton required")
 class FusionTests(unittest.TestCase):
+    @isolated_profile
+    def test_discovery_resumes_calibration_and_partial_pairs(self):
+        from kernelagent.agent import discovery
+
+        source = "import torch\ndef scale(x): return x * torch.rsqrt(x.pow(2).mean(-1,True)+1e-5)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write = trials.save_result
+            for name in ("pilot-aa-baseline-2.json", "visible-aa-baseline-1.json", "selection.json"):
+                def interrupt(path, value):
+                    write(path, value)
+                    if path.name == name:
+                        raise InterruptedError
+
+                with patch.object(trials,"save_result",interrupt), self.assertRaises(InterruptedError):
+                    discovery.run(root,source,pair_budget=20)
+            pairs = {p:p.stat().st_mtime_ns for p in root.rglob("pairs/*.json")}
+            result = discovery.run(root,source,pair_budget=20)
+            self.assertEqual(len(pairs),result["used_pairs"])
+            self.assertLessEqual(result["used_pairs"],20)
+            self.assertIn(result["pilot"]["block"],(32,64,128))
+            self.assertIsNone(result["total_ms"])
+            self.assertEqual(discovery.verify(root),result)
+            self.assertEqual(pairs,{p:p.stat().st_mtime_ns for p in root.rglob("pairs/*.json")})
+            with self.assertRaises(ValueError):
+                discovery.run(root,source.replace("1e-5","1e-4"),pair_budget=20)
+
     def test_feedback_schedule_crash_sequence(self):
         source = "def op(x): return (x.sigmoid() * x + x) * 0.5\n"
         scenes = [dict(name=name, seed=n, args=[dict(shape=[n,129], dtype="float16", device="cuda")])
@@ -378,11 +405,13 @@ class FusionTests(unittest.TestCase):
             source_path = Path(tmp)/"input.py"
             settings = dict(rtol=.001, atol=.0001)
 
-            def build(source, args):
+            def build(source, args, *, tiled=0):
                 source_path.write_text(source)
                 base = load_entry(source, source_path, "mix")
                 graph = profile_entry(base, source_path, args, graph=True)["graph"]
                 plan = lower(source, "mix", graph, config=reduction.CONFIG)
+                if tiled:
+                    plan.update(tile_rows=tiled,warps=2)
                 key = "_ka_" + program_key(plan)
                 code = emit(plan)
 
@@ -401,6 +430,20 @@ class FusionTests(unittest.TestCase):
                           "    return (u / u.sum(-1, True))" + (".half()" if dtype == torch.float16 else ""))
                 base, compile_fn = build(source, (torch.randn(7, 513, device="cuda", dtype=dtype),))
                 fn = compile_fn()
+                odd = torch.randn(7, 513, device="cuda", dtype=dtype)
+                _, tiled = build(source, (odd,), tiled=2)
+                packed = tiled()
+                for rows in (1, 6, 7):
+                    torch.testing.assert_close(packed(odd[:rows]), base(odd[:rows]), **settings)
+                for tile, expr in ((4, "x * (x + w).mean(-1,True)"), (8, "(x + r).sum(-1,True)")):
+                    args = (odd,torch.randn(513,device="cuda",dtype=dtype)) if tile==4 else (
+                        odd,torch.randn(7,1,device="cuda",dtype=dtype))
+                    params = "x,w" if tile==4 else "x,r"
+                    ref, construct = build(f"def mix({params}): return {expr}\n", args,tiled=tile)
+                    fused = construct()
+                    torch.testing.assert_close(fused(*args),ref(*args),**settings)
+                    with self.assertRaises(ValueError):
+                        fused(odd[:,::2],args[1])
                 for seed, width in enumerate((1, 127, 128, 513, 768, 1024, 1025, 2048, 4096)):
                     torch.manual_seed(seed)
                     x = torch.randn(8, width, device="cuda", dtype=dtype)

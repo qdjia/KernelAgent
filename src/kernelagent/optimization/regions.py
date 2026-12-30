@@ -4,7 +4,7 @@ import math
 import re
 
 from kernelagent.analysis import graph, regions
-from kernelagent.optimization import fusion
+from kernelagent.optimization import fusion, reduction
 from kernelagent.optimization.native import native_candidate
 from kernelagent.runtime.inductor import direct_unavailable, unavailable
 
@@ -50,6 +50,10 @@ def opportunities(plan, profile):
             routes["triton"] = fusion.emit(program)
         if not unavailable(env):
             routes["inductor"] = code
+        if ("triton" in routes and plan.get("version") == 6 and "anchor" in program
+                and program["scopes"][-1] == "element"
+                and all(s == "element" for s in program["scopes"][:len(program["arguments"])])):
+            routes["tile2"] = fusion.emit(dict(program, tile_rows=2))
         if not routes:
             row["skip"] = "no available backend"
             continue
@@ -61,6 +65,11 @@ def opportunities(plan, profile):
         fact.update(source_lines=row["source_lines"], kernels=launches, priority=priority,
                     elements=math.prod(fact["output"]["shape"]), routes=list(routes),
                     expression=code, can_fold_weight=bool(extra))
+        if plan.get("version", 0) >= 7:
+            fact.update(nodes=row["nodes"], dependencies=program["steps"], precision=program["config"]["precision"])
+            if "triton" in routes and "anchor" in program:
+                fact.update(tiles=reduction.tile_sizes(program), axis=program["axis"], roles=program["scopes"],
+                            block=program["visible"]["block"])
         choices[key] = dict(row=row, fact=fact, routes=routes, program=program, prefix=prefix, weighted=extra)
     order = sorted(choices, key=lambda k: (-choices[k]["fact"]["priority"], k))
     return rows, {k: choices[k] for k in order[:3]}, text
@@ -70,9 +79,15 @@ def implementation(cut, action):
     route = action["route"]
     if route == "weighted":
         return cut["weighted"], None
-    if route in ("launch", "triton"):
+    if route in ("launch", "triton", "tile2", "tile"):
         p = cut["program"]
-        if route == "launch":
+        if route == "tile2":
+            p = dict(p, tile_rows=2)
+        if route == "tile":
+            if action["rows"] not in cut["fact"]["tiles"]:
+                raise ValueError("unsupported row tile")
+            p = dict(p, tile_rows=action["rows"])
+        if route in ("launch", "tile"):
             if "anchor" not in p:
                 p = dict(p, config=dict(p["config"], block=action["block"]))
             if action["warps"] != 4:

@@ -119,11 +119,10 @@ def compare_revision(path, folder, *, live=False):
     trial, _ = program.compare(folder,"visible",plan,binding,case)
     print("parent vs revision",folder.name,trial["outcome"],trial["pairs"],
           {k:v for k,v in trial.get("stats",{}).items() if k in ("baseline_ms","candidate_ms","threshold_ms","speedup")})
+    return trial["outcome"]
 
 
 def study(root, assets=None):
-    if (root/"SHA256SUMS").exists():
-        verify_manifest(root.resolve())
     records = development()
     if assets:
         model = model_settings("planner")["planner_model"]
@@ -140,7 +139,10 @@ def study(root, assets=None):
     actual = {p.parent.relative_to(root).as_posix() for p in root.rglob("region.json")}
     if actual - expected or not assets and actual != expected:
         raise ValueError("unexpected trial set")
+    if not assets:
+        verify_manifest(root.resolve())
     totals, ratios = {}, {}
+    confirmations = []
     failures = 0
     for name, arms in spec["order"].items():
         task = spec["tasks"][spec["repeated"] if name == "repeat" else name]
@@ -161,6 +163,8 @@ def study(root, assets=None):
                     raise RuntimeError("consecutive model service errors")
             counts = metrics(r)
             ratio, payback = deployment(path,r,counts,spec["calls"])
+            if any(a["deployed"] and a["relation"] == "revision" for a in r["decisions"]):
+                confirmations.append((path,counts))
             if mode == "adaptive":
                 counts["skipped"] = len(r["decisions"]) - counts["requests"]
             if not counts.get("rebuilt") and r["total_ms"] is not None:
@@ -174,10 +178,19 @@ def study(root, assets=None):
                 totals.setdefault(arm,Counter()).update(counts)
                 if counts.get("rebuilt"):
                     ratios.setdefault(arm,[]).append(ratio)
+    for path, counts in confirmations:
+        # The v5 release has one three-process contrast. Live runs are development data.
+        if assets:
+            print("development only: needs independent parent checks", path)
+            continue
+        if len(confirmations) != 1 or path != root/"energy/combined":
+            raise ValueError("unexpected v5 release confirmation set")
+        checks = [compare_revision(path, root/"confirmation"/str(i)) for i in range(1,4)]
+        totals[path.name].update(parent_unstable=checks.count("measurement_unstable"),
+                                 parent_improved=int(counts["rebuilt"] and checks == ["passed"]*3))
+    if not confirmations and (root/"confirmation").exists():
+        raise ValueError("inapplicable parent contrast")
     report(totals,ratios)
-    if (root/"confirmation").is_dir():
-        for i in range(1,4):
-            compare_revision(root/"energy/combined",root/"confirmation"/str(i))
 
 
 if __name__ == "__main__":

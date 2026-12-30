@@ -13,7 +13,7 @@ from kernelagent.agent.regions import choose
 from kernelagent.analysis.regions import parse
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.evidence.portfolio import sha256
-from kernelagent.runtime.program import entry_costs
+from kernelagent.runtime.program import entry_costs, verified_rebuild
 from kernelagent.runtime.inputs import inputs_for, load_entry
 from kernelagent.runtime.trials import cached, read_checkpoint
 
@@ -61,7 +61,7 @@ def manifest():
     return dict(tasks=data, timing=TIMING, calls=100000)
 
 
-def resnet(assets):
+def resnet(assets, layer=2):
     import torch
     import torchvision
     from PIL import Image
@@ -72,7 +72,7 @@ def resnet(assets):
         raise ValueError("requires torchvision 0.26.0")
     model = resnet18()
     model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
-    block = model.eval().cuda().layer2[0]
+    block = getattr(model.eval().cuda(),f"layer{layer}")[0]
     values = []
     def record(module, args, out):
         values.append(out.clone())
@@ -89,7 +89,7 @@ def resnet(assets):
         torch.testing.assert_close(adapter(skip, path), out, rtol=0, atol=0)
         rows.append((skip, path))
     return rows, dict(model="ResNet18", version=torchvision.__version__, weights=sha256(weights),
-                      image=sha256(image), views=["original","horizontal","vertical"], layer="layer2.0 residual")
+                      image=sha256(image), views=["original","horizontal","vertical"], layer=f"layer{layer}.0 residual")
 
 
 def samples(task, assets):
@@ -105,7 +105,7 @@ def samples(task, assets):
                 torch.testing.assert_close(op(*args), QuickGELUActivation()(*args), rtol=0, atol=0)
         return dict(settings=settings)
     if task["source"] == VISION:
-        rows, origin = resnet(assets)
+        rows, origin = resnet(assets, task.get("layer",2))
     else:
         source, captured, origin = capture(assets/"smol", True, layer_index=task.get("layer", LAYER))
         if source != task["source"]:
@@ -120,7 +120,7 @@ def collect(root, task, mode, assets, reference, memory):
     with torch.no_grad(), execution_lock(GPU):
         data = samples(task, assets)
     r = run(root, task["source"], **data, agent=mode, limit=task["slots"], pair_budget=task["pairs"],
-            reference=reference, memory=memory)
+            reference=reference, memory=memory, version=5)
     if r["recommended"]:
         with execution_lock(GPU):
             cached(root/"recheck.json", fingerprint(r), lambda: rebuild(root, data.get("captured")))
@@ -163,20 +163,23 @@ def metrics(r):
     local = [t["local"]["visible"] for t in trials if "local" in t]
     entry = [t["entry"]["visible"] for t in trials if t["entry"]]
     actions = r["decisions"]
-    winner = next((a for a in actions if a["candidate"] and a["candidate"] == r.get("selected")), {})
+    unstable = [(phase,scene) for t in trials for phase in ("local","entry")
+                for scene,v in t.get(phase,{}).items() if v["outcome"] == "measurement_unstable"]
+    terminal = r["reason"] == "global_instability"
     costs = r["costs"]
     novel = {a["candidate"] for a in actions if a["source"] == "generated"}
     # Older memory runs only sealed the pre-memory default. Its counterfactual is unknown.
     unknown = "experience" in r and any("effective" not in a and "legal" in a for a in actions)
     return dict(tasks=1, supported=1, changed=int(not unknown and any(a["changed"] for a in actions)),
-                attribution_unknown=int(unknown), changed_wins=int(not unknown and winner.get("changed",False)),
-                direct_wins=int(winner.get("source") in ("generated","selected")),
-                fallback_wins=int(winner.get("source") == "fallback"),
-                revision_wins=int(winner.get("relation") == "revision"),
+                attribution_unknown=int(unknown), changed_wins=0, direct_wins=0, fallback_wins=0,
+                revision_wins=0, rebuilt=0, unstable_local=unstable.count(("local","visible")),
+                unstable_entry=unstable.count(("entry","visible")),
+                unstable_selection=sum(scene=="selection" for _,scene in unstable),
+                unstable_terminal=int(terminal), recovered=int(bool(unstable) and r["recommended"]),
                 requests=costs["model_calls"], tokens=costs["tokens"].get("total_tokens",0), model_ms=costs["model_ms"],
                 total_ms=r.get("total_ms") or 0, missing_total=int(r.get("total_ms") is None),
                 environment_failed=int(any(v["outcome"] == "environment_unavailable" for v in steps)),
-                novel=len(novel), novel_wins=int(r.get("selected") in novel),
+                novel=len(novel), novel_wins=0,
                 revisions=sum(a["relation"] == "revision" for a in actions),
                 fallbacks=sum(a["source"] == "fallback" for a in actions),
                 stops=sum(a["source"] == "stop" for a in actions),  regions=len(r["regions"]), discovered=int(bool(r["regions"])),
@@ -185,7 +188,7 @@ def metrics(r):
                 local_pass=sum(v["outcome"] == "passed" for v in local),
                 joined=len(entry), entry_correct=sum(v["check"]["passed"] for v in entry),
                 entry_pass=sum(v["outcome"] == "passed" for v in entry),
-                recommended=int(r["recommended"]), unstable=int(r["reason"] == "global_instability"),
+                recommended=int(r["recommended"]), unstable=int(bool(unstable)),
                 pairs=r["used_pairs"], gpu_ms=sum(v["gpu_ms"] for v in steps),
                 settle_ms=sum(v.get("settle_ms", 0) for v in steps), elapsed_known_ms=r["elapsed_ms"] or 0, missing_elapsed=int(r["elapsed_ms"] is None))
 
@@ -193,15 +196,20 @@ def metrics(r):
 def deployment(target, r, counts, calls):
     """Return the worst amortized scene. No gain credited without a verified rebuild."""
     from math import floor
-    from kernelagent.runtime.deployment import validate_reply
 
     if not r["recommended"]:
         return 1.0, None
     reply = read_checkpoint(target/"recheck.json", fingerprint(r))
-    validate_reply("program", dict(identity=r["deployment"]["identity"], timing=TIMING), reply, None)
-    counts["rebuilt"] = int("failure" not in reply and all(v["passed"] for v in reply["checks"].values()))
+    request = dict(identity=r["deployment"]["identity"], timing=TIMING)
+    counts["rebuilt"] = int(verified_rebuild(request, reply))
     if not counts["rebuilt"]:
         return 1.0, None
+    winner = next(a for a in r["decisions"] if a["candidate"] == r["selected"])
+    changed = not counts["attribution_unknown"] and winner["changed"]
+    counts.update(changed_wins=int(changed), fallback_wins=int(winner["source"] == "fallback"),
+                  direct_wins=int(changed and winner["source"] in ("generated","selected")),
+                  revision_wins=int(changed and winner["relation"] == "revision"),
+                  novel_wins=int(changed and winner["source"] == "generated"))
     trial = next(t for t in r["trials"] if t["id"] == r["selected"])
     costs = entry_costs(trial, r["deployment"], calls)
     counts["steady_min"] = min(s["stats"]["speedup"] for s in trial["entry"].values())
@@ -287,13 +295,14 @@ def study(root, assets=None, live=False, split=None):
             if any(c["source"] != "real_api" for c in r["calls"]):
                 raise ValueError("unverified model provider")
             winner = next((d["source"] for d in r["decisions"] if d["candidate"] and d["candidate"] == r.get("selected")), "-")
-            counts["negative_wins"] = int(task["negative"] and r["recommended"])
             print(name, mode, r["reason"], winner, [(d["source"],d["relation"]) for d in r["decisions"]], flush=True)
             if r["recommended"]:
                 ratio, _ = deployment(target, r, counts, design["calls"])
                 print("deployment", round(ratio,3), "rebuild", counts["rebuilt"])
-                for label in labels:
-                    ratios.setdefault(label, []).append(ratio)
+                if counts["rebuilt"]:
+                    for label in labels:
+                        ratios.setdefault(label, []).append(ratio)
+            counts["negative_wins"] = int(task["negative"] and counts["rebuilt"])
             for label in labels:
                 totals.setdefault(label, Counter()).update(counts)
             if mode == "local" and task["online"] and online:
@@ -304,8 +313,8 @@ def study(root, assets=None, live=False, split=None):
                 ids = [s["candidate"] for s in seen]
                 totals.setdefault("fixed", Counter()).update(tasks=1, requests=cost["model_calls"],
                     tokens=cost["tokens"].get("total_tokens",0), model_ms=cost["model_ms"],
-                    fallbacks=sum(cost["fallbacks"].values()), covered=int(r.get("selected") in ids),
-                    winners=int(r["recommended"]), stopped=int(len(seen)<len(r["public"])))
+                    fallbacks=sum(cost["fallbacks"].values()), covered=int(counts["rebuilt"] and r.get("selected") in ids),
+                    winners=counts["rebuilt"], stopped=int(len(seen)<len(r["public"])))
                 print(name, "fixed", ids, "of", [s["candidate"] for s in r["public"]],
                       "selected", r.get("selected"), cost["model_calls"], cost["tokens"].get("total_tokens",0),
                       round(cost["model_ms"]), flush=True)

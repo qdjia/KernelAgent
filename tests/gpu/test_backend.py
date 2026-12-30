@@ -181,7 +181,10 @@ class BackendTests(unittest.TestCase):
                 self.assertEqual(run(root, source, agent="feedback", memory=db), result)
                 api.assert_called_once()
             self.assertEqual(result["decisions"][0]["source"], "stop")
-            self.assertEqual(verify(root)["used_pairs"], 0)
+            replay = verify(root)
+            self.assertEqual(replay["trials"], [])
+            self.assertEqual(replay["pilot"]["pairs"], 2)
+            self.assertEqual(replay["used_pairs"], replay["pilot"]["pairs"])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     @isolated_profile

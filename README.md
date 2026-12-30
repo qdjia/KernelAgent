@@ -7,9 +7,11 @@
 ```mermaid
 flowchart LR
     S[源码与输入] --> G[Visible 计算图与 GPU 证据]
-    G --> P[本地默认与可选经验]
+    G --> P[区域约束与本地候选]
     P --> V[正确性与完整入口配对]
-    V -->|未通过且预算足够| A[固定枚举或授权模型修订]
+    V -->|反事实评测| C[冻结 Visible 并收齐各策略提案]
+    C -->|去重后测量| H
+    V -->|未通过且预算足够| A[本地搜索或模型组合调度]
     A --> V
     V -->|冻结候选| H[Selection 独立筛选]
     H --> F[新进程 Final 与部署成本]
@@ -18,7 +20,96 @@ flowchart LR
 
 `optimize discover` 默认在本机决策。加 `--agent early` 可在 Visible 完整入口通过后结束探索，`--agent grid` 使用同一提前停止条件，按固定顺序试启动配置。`--agent adaptive` 先测本地候选，存在可验证的替代路线时才请求模型。加 `--memory` 可读入[已验证经验](#跨任务经验)。历史失败可以延后候选，无法否决本次实测。数值冲突优先降序，其余矛盾仅参考。只有相同布局或相同语义的兼容连续尺度可优先测试，存储偏移、连续性或广播语义变化不给予优先级。
 
-模型只接收 Visible 区域、已测记录、可选历史提示与剩余预算，在去重后的菜单中选择动作或停止。程序校验引用，将同区域修订关联到实际父候选的最后测量阶段。解释里的硬件原因是待验证假设。Selection 和 Final 不进入搜索反馈。每轮的 `default / effective / proposed / executed / deployed` 依次记录本地默认、应用策略后的默认、模型提案、执行动作和部署状态。只有执行了不同于有效默认的模型提案才计为改变决策。
+模型只接收 Visible 区域、已测记录、可选历史提示与剩余预算，在 adaptive 模式组合合法变换或停止。程序校验引用，将同区域修订关联到实际父候选的最后测量阶段。解释里的硬件原因是待验证假设。Selection 和 Final 不进入搜索反馈。每轮的 `default / effective / proposed / executed / deployed` 依次记录本地默认、应用策略后的默认、模型提案、执行动作和部署状态。只有执行了不同于有效默认的模型提案才计为改变决策。
+
+### 从真实观测生成行归约 Kernel
+
+```powershell
+# 复算已封存的六组对照。在仓库根目录执行，无需模型、GPU 或权重。
+uv run --locked --isolated python -m benchmarks.counterfactual portfolio/synthesis.zip
+
+# 用已装好 CUDA 和 Triton 的环境运行新任务。重复同一命令可续跑。
+$src = 'examples/source/gated_projection.py'
+uv run --no-sync kernelagent optimize discover $src --run results/local7 --max-candidates 3
+uv run --no-sync kernelagent optimize verify results/local7
+
+# 可选，发送 Visible 表达式和测量，授权最多两次模型请求
+uv run --no-sync --env-file .env kernelagent optimize discover $src --run results/agent7 --agent adaptive --max-candidates 3
+```
+
+新任务使用 v7。只用 Visible 原实现做两轮 A/A 校准，从 32、64、128 次调用中选首个预计达到 2 ms 的块，否则取 128。局部与整段入口各做两侧 A/A 和交替 A/B。默认每侧预热 128 次，每轮 21 块，3 轮配对差都要超过噪声和基线 2%。不稳定可复测一次，复测无法单独推翻首次失败。默认三候选预留上限 254 对，含校准、复测和组合余量。只有通过 Selection、独立进程 Final 和部署成本检查的任务才在根目录提供 `experiment.py` 与 `experiment.diff`。
+
+[三任务实测包](portfolio/synthesis.zip)使用 Windows RTX 4060 Laptop、PyTorch 2.11.0+cu128、Transformers 4.57.6。GemmaRMSNorm 用生成的 FP32 输入，SmolLM2-135M-Instruct 第 17 层 Prefill 的输入归一化与 SiLU 门控用真实捕获。采集时逐项与上游输出精确比对。上游路径、Apache-2.0 片段、模型 revision 和公开输入见 `protocol.json`。这些时间只覆盖适配入口。
+
+**真实改写**　Gemma 首轮原生实现的局部点估计为 1.858×，整段未确认。Qwen4-35B-A3B 在 `gemma/agent/decision-2.json` 引用 E1，提出先按 4 行分块、再设 2 个 warp，假设能复用特征权重。程序校验区域、依赖、精度、布局与资源上限后生成 Triton。以下为 `gemma/552d3a6ca02289d62b2a/experiment.diff` 节选。
+
+```diff
+-    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+-    return y * (1.0 + weight)
++    return _ka_cut_266848ce74ebf088(weight, x)
+...
++    row = tl.program_id(0) * 4 + tl.arange(0, 4)[:, None]
++    col = tl.arange(0, BLOCK)[None, :]
++    mask = (row < rows) & (col < width)
++    idx = row * width + col
++    v0 = tl.load(p0 + col, col < width, other=0.).to(tl.float32)
+```
+
+385×1537 使用 97 个程序块，每块共享一个特征向量，按行独立做 FP32 归约，掩码处理尾行和填充列。首轮采集中 16 个编译实现均未观察到 kernel。事后统一在新进程对这 16 个零配对记录各补一次分派确认，保留原失败及成本，模型不再决策。仅 2 个获得确认。上例 Visible 整段 238.48 → 78.22 µs，配对加速比 3.069×，最大绝对误差 1.91e−6。与父候选的正反直比分别不稳定和无法判定，Grid 缺少有效分派，Selection 也未确认分派。**保留原实现**。另一例 `prenorm/agent/decision-3.json` 根据 E2 的未确认分派把单行改成 4 行、8 warp，仍未确认。
+
+| 三题合计，最多三候选 | 搜索配对 | 请求 / tokens | 模型等待 s | 搜索及实际交付各 s | 独立部署 |
+|---|---:|---:|---:|---:|---:|
+| 首轮即停 | 54 | 0 / 0 | 0 | 34.58 | 0/3 |
+| Grid | 54 | 0 / 0 | 0 | 38.02 | 0/3 |
+| Local / Memory 各 | 81 | 0 / 0 | 0 | 54.69 | 0/3 |
+| Agent | 72 | 6 / 10,347 | 15.60 | 61.68 | 0/3 |
+| Agent + Memory | 72 | 6 / 10,184 | 13.23 | 58.90 | 0/3 |
+
+各组独立承担公共准备和自身试验成本。按轮封存提案后按入口 AST 去重。3 个公共首轮之外，6 个实现仅模型组提出，9 个仅非模型组提出。15 条开发经验未命中。物理搜索 99 对，另有校准 6 对、两进程反向直比 81 对（配对墙钟 13.38 s）。直比只做归因。无入选者，因此没有重建开销，也没有可报告的回本点。按 1 万、10 万、100 万次计，净节省均为各组成本的负值。缺失记录的耗时按未知处理。
+
+实测进程使用 CPU 亲和掩码 50331648、OMP 和 MKL 各一线程，掩码依赖本机拓扑。重新采集需锁定权重和编译环境，在新目录执行 `uv run --no-sync --env-file .env python -m benchmarks.counterfactual results/s7 --synthesis --live --assets results/model-assets --publish results/s7.zip`。会发起最多 12 次真实请求。重建已发布结论请用上方离线命令，重新采集的模型决策和测量可能不同。
+
+### 在同一个首轮结果上比较决策（历史 v6）
+
+```powershell
+# 本地搜索，无模型请求。换成自己的可信 PyTorch 单文件即可。
+uv run --no-sync kernelagent optimize discover examples/source/gated_projection.py --run results/gates
+# 在仓库根目录复算，保留同目录下的 adaptive.zip 和 transfer.zip
+uv run --locked --isolated python -m benchmarks.counterfactual portfolio/counterfactual.zip
+```
+
+**结论**　在这 8 个入口上，Agent 没有击败 Grid 或 Local。六种策略都在同一 2/8 任务上通过独立重建，胜者都是公共首轮的原生实现。Agent 少测了 72 对，计入模型等待后比 Local 少用 18.25 秒。始终停止的策略花费更低，也没有错过本批已验证收益。
+
+[共享状态实验](portfolio/counterfactual.zip)用一份原始源码、输入指纹、Visible 图、首轮观测和剩余预算生成每题的 `state.json`。所有策略完成提案并封存 `decisions.json` 后，程序按完整入口 AST 去重执行。各组最多使用首轮和一次后续动作，停止保留首轮资格。仅经验组可额外读取冻结的 15 条开发记录。Selection 在本地筛选，`choices.json` 先锁定各组胜者，随后每个不同胜者做一次新进程 Final 和一次独立重建。失败不改选。候选与父实现、其他候选的直接对照只用于事后归因。
+
+| 策略 | 后续候选 / 停止 | 与 Local 不同 | 逻辑配对 | 请求 / tokens | 逻辑搜索秒 | 净节省秒，分别调用 1万 / 10万 / 100万次 |
+|---|---:|---:|---:|---:|---:|---:|
+| Local | 8 / 0 | 0/8 | 288 | 0 / 0 | 130.63 | −128.57 / −109.94 / +76.41 |
+| Memory | 8 / 0 | 0/8 | 288 | 0 / 0 | 130.63 | −128.57 / −109.94 / +76.41 |
+| Grid | 8 / 0 | 8/8 | 351 | 0 / 0 | 127.85 | −125.79 / −107.16 / +79.19 |
+| 始终停止 | 0 / 8 | 8/8 | 144 | 0 / 0 | 73.89 | −71.83 / −53.20 / +133.15 |
+| Agent | 4 / 4 | 5/8 | 216 | 8 / 14,995 | 112.38 | −110.32 / −91.68 / +94.66 |
+| Memory + Agent | 3 / 5 | 6/8 | 198 | 8 / 15,142 | 102.56 | −100.50 / −81.87 / +104.47 |
+
+每组均按 8 题计。Qwen4-35B-A3B 的 16/16 次正式决策合法，7 个非停止提案均与其他组共享。部署比几何均值均为 1.208×，未部署按 1×。每题取 Visible、Selection 较小的稳态节省，计入部署初始化，减去该组独立承担的准备、测量、模型等待和首次部署验证墙钟，再跨题求和。未计 API 费用、进程外启动、事后直比和额外重建。正负迁移按是否新增或失去可部署结果判定，两组记忆对照各 0 正、0 负、8 个部署结果相同。视觉任务多一次停止，单次采样无法分离随机性与提示影响。
+
+**复核两次决策**　`layer/agent/decision-2.json` 引用 E1 后选择停止。SmolLM2 第 8 层 FP32 Prefill 残差分支首轮将手写归一化替换为原生 RMSNorm。完整入口 Visible 433.57→319.55 µs，Selection 428.95→316.98 µs，Final 独立重建最大绝对误差 7.63e−6。10 万次部署比 1.353×，含 Agent 搜索成本约 25.5 万次回本，加入独立重建后为 294,879 次。八题 Agent 搜索合计 112.38 秒，独立重建 8.79 秒，交付合计 121.17 秒。这个收益来自公共首轮。另一个成功入口是合成 rms，部署比 3.351×。
+
+`energy/agent/decision-2.json` 在初次执行缺少可确认的 GPU 活动时选择 `tile2`，与 Grid 一致。新路线让一块二维 tile 的两个独立行分别归约，掩码保护奇数尾行，仅开放给输入为整矩阵、输出逐元素的行归约。完整入口 Visible 103.83→72.53 µs，配对差没有越过 35.71 µs 的 A/A 门槛。两进程反向直比中，相对 Inductor 一次领先、一次未确认。保留原实现。相同动作没有独占贡献，缺失分派证据的父候选不参与直比，未观察的占用率和带宽不作归因。
+
+**测量边界**　原协议预热 128 次，每侧 21 个样本，每样本 16 调用。共享实验按原版 Visible 的两轮自比较，从 32、64、128 中选择首个预计达到 2 ms 的块长，封顶 128。所有路径沿用该块长。CUDA Events 覆盖整块，结束事件同步后除以次数，含调用内分配与主机提交间隙。首次编译、Profiler 设备活动和主机时钟独立记录。每次判定含双方各 3 对 A/A 和 3 对交替 A/B。保留漂移否决和原门槛，每轮差还须超过两倍最大 A/A 差及基线的 2%。仅不稳定时再测一次，重测转稳也只记证据不足。历史 v6 每组最多 144 对，v7 研究对照每组最多 216 对，均将校准和事后直比另计。
+
+`audit/` 复用旧版 energy、wider、rms 的输入与代码，3 个独立进程轮换协议顺序。7 组对照的三次裁决完全一致数从 1/7 到 3/7，不稳定从 11/21 到 5/21，同实现误胜均 0/9。配对墙钟从 12.08 秒升至 25.77 秒，另付 1.22 秒校准。energy 的 4→2 warps 仍未确认。正式共享实验 50 个有计时的阶段中 5 个首次不稳、复测转稳，全部保留不确定。另有 6 个局部阶段未确认 GPU 活动，不计作计时失败或加速。结论限于单台 4060 Laptop 和所测入口。
+
+**重新采集**　前六题是已知回归，新增两题为 [Transformers 4.57.6](https://github.com/huggingface/transformers/blob/v4.57.6/src/transformers/models/llama/modeling_llama.py) 的 SmolLM2 第 13 层真实 Prefill 分支（Apache-2.0）和 [TorchVision 0.26.0](https://github.com/pytorch/vision/blob/v0.26.0/torchvision/models/resnet.py) 的 ResNet-18 layer3.0 真实残差加法与 ReLU（BSD-3-Clause）。权重版本、输入哈希和公开输入在各题 `plan.json`。仅重采集需要下文列出的模型资产、TorchVision 和编译环境。对照诊断核对历史运行设备和版本。以下命令授权最多 16 次真实请求，使用专用新目录，中断后原命令续跑，发布文件须不存在。原实验进程亲和掩码 50331648，仅适用于对应 CPU 拓扑。
+
+```powershell
+uv run --no-sync --env-file .env python -m benchmarks.counterfactual results/cf-run --assets results/model-assets --live --publish results/cf.zip
+```
+
+### 独立端到端搜索对照（历史 v5）
+
+以下每组独立执行首轮，受测量波动影响。其部署差异不能直接归因于策略选择。正式回放要求完整清单和实际获胜修订对应的三份父子直比。新采集的工作目录属于开发实验。
 
 **复算六组对照**。从仓库根目录运行，保留仓库中的 `portfolio/transfer.zip`，用于重新验证开发快照。无需安装 PyTorch、GPU 或 API。真实实验另需下文 CUDA 环境、模型资产和显式授权。
 
@@ -315,7 +406,7 @@ uv run --no-sync kernelagent optimize verify "results/$id.zip"
 ```powershell
 $src = 'examples/source/gated_projection.py'
 uv run --no-sync kernelagent optimize discover $src
-uv run --no-sync kernelagent optimize discover $src --run results/gates --max-candidates 3 --pair-budget 126
+uv run --no-sync kernelagent optimize discover $src --run results/gates --max-candidates 3 --pair-budget 254
 uv run --no-sync kernelagent optimize verify results/gates
 ```
 

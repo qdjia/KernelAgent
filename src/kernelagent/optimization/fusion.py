@@ -100,16 +100,18 @@ def lower(source, entry, graph, *, config=CURRENT):
                 steps=steps, config=config, **layout)
 
 
-def expression(op, operands, reduction_dtype=None):
+def expression(op, operands, reduction_dtype=None, *, tiled=False):
     x, *rest = map(str, operands)
+    axis = int(tiled)
+    expand = "[:, None]" if tiled else ""
     if op == "amax":
-        return f'tl.max(tl.where(mask, {x}, -float("inf")), axis=0)'
+        return f'tl.max(tl.where(mask, {x}, -float("inf")), axis={axis}){expand}'
     if op in ("sum", "mean"):
         # dtype= casts each element before FP32 accumulation. The result
         # still rounds separately, like any other half-valued ATen node.
         if reduction_dtype == "float16":
             x = f"{x}.to(tl.float16).to(tl.float32)"
-        total = f"tl.sum(tl.where(mask, {x}, 0.0), axis=0)"
+        total = f"tl.sum(tl.where(mask, {x}, 0.0), axis={axis}){expand}"
         return total if op == "sum" else f"tl.div_rn({total}, width * 1.0)"
     if op == "div":
         return f"tl.div_rn({x}, {rest[0]})"
@@ -127,7 +129,7 @@ def program_key(plan):
     if "warps" in plan:
         key += f"_w{plan['warps']}"
     if "anchor" in plan:
-        return key + f"_r{plan['anchor']}"
+        return key + (f"_tile{plan['tile_rows']}" if plan.get("tile_rows") else "") + f"_r{plan['anchor']}"
     if plan["config"]["generator"] >= 3:
         block = plan["config"]["block"]
         if type(block) is not int or block not in BLOCKS:
@@ -148,15 +150,19 @@ def emit(plan):
     for i, scope in enumerate(plan.get("scopes", ["element"] * count)[:count]):
         load = {"element": "idx, mask, other=0.", "row": "row",
                 "feature": "col, mask, other=0.", "feature2": "col, mask, other=0."}[scope]
+        if plan.get("tile_rows") and scope != "element":
+            # Fetch the feature vector once for the tile; row scalars once per valid row.
+            load = "row, row < rows, other=0." if scope == "row" else "col, col < width, other=0."
         body.append(f"    v{i} = tl.load(p{i} + {load}).to(tl.float32)")
     casts = {r["output"]: r["cast"] for r in plan.get("reductions", ())}
     for i, (op, operands, dtype) in enumerate(plan["steps"], count):
-        value = expression(op, operands, casts.get(i, plan.get("reduction_dtype")))
+        value = expression(op, operands, casts.get(i, plan.get("reduction_dtype")), tiled=bool(plan.get("tile_rows")))
         if dtype == "float16":
             value = f"({value}).to(tl.float16).to(tl.float32)"
         body.append(f"    v{i} = {value}")
     if "anchor" in plan and plan["scopes"][-1] == "row":
-        body.append(f"    tl.store(out + row, v{i})")
+        mask = ", row < rows" if plan.get("tile_rows") else ""
+        body.append(f"    tl.store(out + row, v{i}{mask})")
     else:
         body.append(f"    tl.store(out + idx, v{i}, mask)")
     operations = "\n".join(body)

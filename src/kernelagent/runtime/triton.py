@@ -26,6 +26,18 @@ def row_anchor(name):
     return int(index) if marker else None
 
 
+def tile_rows(name):
+    _, marker, tail = name.partition("_tile")
+    return int(tail.split("_")[0]) if marker else 1
+
+
+def row_schedule(shape, name):
+    schedule = reduction.schedule(shape)
+    schedule["num_warps"] = warps(name)
+    schedule["grid"] = -(-shape[0] // tile_rows(name))
+    return schedule
+
+
 class Direct:
     """Observe the generated wrapper's real non-warmup launches, including timed calls."""
 
@@ -41,13 +53,16 @@ class Direct:
         self.anchor = row_anchor(name)
         self.block = CONFIG["block"] if block is None else block
         run = type(self.kernel).run
+        tile = tile_rows(name)
 
         def observe(*args, **kwargs):
             if self.anchor is None:
                 matches = args[-1] == self.block
             else:
                 rows, width = args[self.anchor].shape
-                matches = (kwargs["grid"] == (rows,) and args[-2:] == (width, reduction.block_for(width)))
+                size = -(-rows // tile)
+                matches = (kwargs["grid"] == (size,) and args[-2:] == (width, reduction.block_for(width))
+                           and (tile == 1 or args[-3] == rows))
             if not matches or kwargs.get("num_warps", reduction.WARPS) != warps(name) or kwargs["enable_fp_fusion"]:
                 self.mismatch = True
                 raise RuntimeError("Triton launch differs from frozen schedule")
@@ -78,8 +93,7 @@ class Direct:
         options = {"num_warps": warps(self.kernel.__name__)} if "_w" in self.kernel.__name__ else {}
         schedule = {}
         if self.anchor is not None:
-            schedule = reduction.schedule(args[self.anchor].shape)
-            schedule["num_warps"] = warps(self.kernel.__name__)
+            schedule = row_schedule(args[self.anchor].shape, self.kernel.__name__)
             self.block = schedule["block"]
             options["num_warps"] = schedule["num_warps"]
         hits = []
@@ -87,7 +101,8 @@ class Direct:
         start = perf_counter()
         try:
             knobs.compilation.listener = lambda **kw: hits.append(kw["cache_hit"])
-            binary = self.kernel.warmup(*args, out, n, self.block, grid=grid, enable_fp_fusion=False, **options)
+            dims = (args[self.anchor].shape[0], n) if tile_rows(self.kernel.__name__) > 1 else (n,)
+            binary = self.kernel.warmup(*args, out, *dims, self.block, grid=grid, enable_fp_fusion=False, **options)
         except CompilationError as exc:
             raise RuntimeError("Triton compilation failed") from exc
         finally:

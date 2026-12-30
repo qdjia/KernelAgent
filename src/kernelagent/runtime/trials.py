@@ -1,3 +1,5 @@
+from contextvars import ContextVar
+
 import difflib
 import hashlib
 import json
@@ -28,7 +30,13 @@ def cached(path, identity, produce):
     return result, False
 
 
+# Formal replay checks the manifest against the files actually consumed by the protocol.
+replay_files = ContextVar("replay_files", default=None)
+
+
 def read_checkpoint(path, identity=None):
+    if replay_files.get() is not None:
+        replay_files.get().add(path)
     record = load_object(path)
     digest = fingerprint(record.get("result"))
     if record.get("identity") != (digest if identity is None else identity) or record.get("sha256") != digest:

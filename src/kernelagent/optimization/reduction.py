@@ -1,4 +1,4 @@
-"""One complete row per program. No compiler imports during evidence replay."""
+"""Bounded complete rows per program. No compiler imports during evidence replay."""
 import math
 
 MAX_WIDTH = 4096
@@ -123,19 +123,32 @@ def verify_specializations(program, settings, checks):
             raise ValueError("one Triton binary cannot encode distinct constexpr blocks")
 
 
+def tile_sizes(program):
+    # Keep one logical tile within 8192 elements. No masking of partial reductions.
+    return [n for n in (2, 4, 8) if n * program["visible"]["block"] <= 8192]
+
+
 def body(plan, symbol, pointers, types, operations):
     anchor = plan["anchor"]
     sizes = {"element": "base.shape", "feature": "(width,)", "feature2": "(1, width)", "row": "(rows, 1)"}
     shapes = ", ".join(sizes[s] for s in plan["scopes"][:len(plan["arguments"])])
     output = "(rows, 1)" if plan["scopes"][-1] == "row" else "base.shape"
     guard = "".join(f" or base.shape[{i}] != 1" for i in plan.get("fixed_axes", ()))
+    tile = plan.get("tile_rows", 1)
+    tiled = tile > 1
+    extent = "rows, " if tiled else ""
+    row_count = f"\n    rows = xs[{anchor}].shape[0]" if tiled else ""
+    grid = f"triton.cdiv(rows, {tile})" if tiled else "rows"
+    row = f"tl.program_id(0) * {tile} + tl.arange(0, {tile})[:, None]" if tiled else "tl.program_id(0)"
+    col = "tl.arange(0, BLOCK)[None, :]" if tiled else "tl.arange(0, BLOCK)"
+    mask = "(row < rows) & (col < width)" if tiled else "col < width"
     return f'''
 
 @triton.jit
-def {symbol}({pointers}, out, width, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
-    col = tl.arange(0, BLOCK)
-    mask = col < width
+def {symbol}({pointers}, out, {extent}width, BLOCK: tl.constexpr):
+    row = {row}
+    col = {col}
+    mask = {mask}
     idx = row * width + col
 {operations}
 
@@ -148,12 +161,12 @@ def _prepare(*xs):
     if any(x.device != base.device or x.shape != shape or x.dtype != dt or not x.is_contiguous()
            for x, shape, dt in zip(xs, ({shapes},), ({types},), strict=True)):
         raise ValueError("expected captured contiguous row and feature input roles and dtypes")
-    return torch.empty({output}, device=base.device, dtype=torch.{plan["steps"][-1][2]}), width, (rows,)
+    return torch.empty({output}, device=base.device, dtype=torch.{plan["steps"][-1][2]}), width, ({grid},)
 
 
 def _launch(*xs):
-    out, width, grid = _prepare(*xs)
+    out, width, grid = _prepare(*xs){row_count}
     with torch.cuda.device(out.device):
-        {symbol}[grid](*xs, out, width, triton.next_power_of_2(width), num_warps={plan.get("warps", WARPS)}, enable_fp_fusion=False)
+        {symbol}[grid](*xs, out, {extent}width, triton.next_power_of_2(width), num_warps={plan.get("warps", WARPS)}, enable_fp_fusion=False)
     return out
 '''

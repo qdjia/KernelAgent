@@ -866,3 +866,165 @@ class DirectEvidenceTests(unittest.TestCase):
                 row["spec"][change] = {}
             with self.subTest(change=change), self.assertRaises(ValueError):
                 study.verify_direct(row, plan, summary)
+
+
+class SharedMeasurementTests(unittest.TestCase):
+    def test_resumed_timing_never_charges_just_the_tail(self):
+        from benchmarks.counterfactual import duration, economics
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/"wall.json"
+            self.assertIsNone(duration(path,"stage",True,None,10))
+            self.assertIsNone(duration(path,"stage",False,None,10))
+            self.assertIsNone(economics({},None)["utility"])
+
+    def test_block_normalization(self):
+        from kernelagent.runtime.inputs import measure_entry
+        import types
+
+        timing = types.ModuleType("kernelagent.benchmarking.timing")
+        timing.measure = lambda fn, inputs, **kwargs: [kwargs["block_size"]*0.5]
+        for block in (1,16,32,128):
+            with patch.dict("sys.modules",{"kernelagent.benchmarking.timing":timing}):
+                self.assertEqual(measure_entry(None,(),dict(warmup=1,samples=1,block_size=block)),[0.5])
+
+    def test_conservative_retry_and_binding(self):
+        from kernelagent.benchmarking import reliability
+
+        plan = dict(inputs=dict(visible=["a"]), runtime=dict(device="gpu"))
+        bad = dict(outcome="measurement_unstable",gpu_ms=2,pairs=9,check=dict(passed=True))
+        good = dict(bad,outcome="passed",stats=dict(deltas_ms=[.1,.2,.3],baseline_ms=1,threshold_ms=.05))
+        for result,label in [(bad,"measurement_unstable"),(good,"inconclusive")]:
+            with patch.object(reliability.program,"compare",side_effect=[(bad,{}),(result,{})]) as measure:
+                row = reliability.compare(Path("."),plan,"visible","x","y")
+                self.assertEqual((measure.call_count,row["pairs"],row["gpu_ms"],row["outcome"]),(2,18,4,label))
+                self.assertNotEqual(*(c.args[3] for c in measure.call_args_list))
+        with patch.object(reliability.program,"compare",return_value=(good,{})) as measure:
+            for current in (plan,dict(plan,runtime=dict(device="gpu2")),dict(plan,inputs=dict(visible=["b"]))):
+                reliability.compare(Path("."),current,"visible","x","y")
+            self.assertEqual(len({c.args[3]["plan"] for c in measure.call_args_list}),3)
+        good["stats"]["deltas_ms"][0] = .01
+        self.assertEqual(reliability.classify(good),"no_material_gain")
+
+    def test_direct_evidence_and_negative_transfer(self):
+        from benchmarks.counterfactual import head_to_head, transfer, identity
+
+        self.assertEqual(identity("x=a+b"),identity("x = a + b # aliased label"))
+        gain = dict(outcome="confirmed_improvement",attempts=[dict(stats=dict(deltas_ms=[1.]))])
+        bad = dict(outcome="measurement_unstable")
+        loss = dict(outcome="performance_regression",
+                    attempts=[dict(stats=dict(deltas_ms=[-1.],threshold_ms=.1,candidate_ms=2))])
+        for second,label in [(bad,"inconclusive"),(gain,"inconclusive"),(loss,"win")]:
+            self.assertEqual(head_to_head([{"p-c":gain},{"p-c":second}],"c","p"),label)
+        self.assertEqual(transfer("agent","combined",dict(agent=dict(valid=True,winner="c"),
+                                                         combined=dict(valid=True,winner=None))),"negative")
+
+    def test_shared_planner_can_only_read_public_observation(self):
+        from kernelagent.agent.regions import choose
+
+        plan = dict(version=6,agent="adaptive",limit=2,model="fake",runtime=dict(device="gpu"),
+                    timing=dict(rounds=3),expected_calls=100,shared="same",
+                    inputs=dict(selection="private",final="reserved"),policies={"grid":"other-arm"})
+        info = dict(id="a", routes=["native","triton","tile2"])
+        cuts = {"a":dict(fact=info, program={"anchor":0},routes=info["routes"],weighted=None)}
+        prior = dict(action=dict(id="a",route="native"),candidate="p",local=dict(outcome="passed"),
+                     entry=dict(outcome="confirmed_improvement"))
+        with TemporaryDirectory() as tmp, patch("kernelagent.agent.regions.model_settings",
+                return_value=model_settings(planner_model="fake")), patch(
+                "kernelagent.agent.decision.ChatBackend.complete",
+                return_value=ModelReply('{"option":2,"evidence":"E1"}',{})) as api:
+            for replay in (False,False,True):
+                self.assertEqual(choose(Path(tmp),plan,cuts,[prior],[],72,replay)["route"],"tile2")
+            self.assertEqual(api.call_count,1)
+            for secret in ("private","reserved","other-arm"):
+                self.assertNotIn(secret,str(api.call_args))
+
+    def test_plan_generation_and_boundaries(self):
+        from zipfile import ZipFile
+        from kernelagent.agent import regions
+        from kernelagent.optimization.regions import implementation, opportunities
+
+        with ZipFile("portfolio/counterfactual.zip") as z:
+            plan,profile=(json.loads(z.read("energy/"+k+".json"))["result"] for k in ("plan","profile"))
+        cuts=opportunities(dict(plan,version=7),profile)[1]
+        key=next(iter(cuts))
+        prior=dict(candidate="a",action=dict(id=key,route="triton"),local=dict(outcome="no_material_gain"))
+        history=[prior]
+        menu=regions.options(regions.legal(cuts,history,True),cuts,history)
+        answer=dict(region=key,transforms=[dict(rows=4),dict(warps=2)],evidence="E1")
+        result=regions.synthesis(answer,menu,history,cuts)
+        self.assertEqual(result["parent"],"a")
+        step = dict(prior, candidate="b", action=result["action"])
+        audit = dict(turn=2, output=result, explanation="missing")
+        decisions = regions.attribution(dict(regions=[cuts[key]["fact"]], calls=[audit], public=[prior, step]))
+        self.assertTrue(decisions[-1]["parsed"])
+        self.assertEqual(decisions[-1]["relation"], "revision")
+        code,symbol=implementation(cuts[key],result["action"])
+        self.assertIn("triton.cdiv(rows, 4)",code)
+        self.assertIn("_w2_tile4_",symbol)
+        # The previous two-row schedule can transfer only if the new region admits it.
+        from kernelagent.agent import experience
+
+        old = dict(signature=experience.signature(plan, cuts[key]), config=dict(route="tile2"),
+                   outcome="deployed", horizon=1, cost_ms=1)
+        matches = experience.retrieve(dict(plan, version=7), cuts, {fingerprint(old): old})
+        hint, = regions.advice(matches, menu)
+        self.assertEqual(menu[hint["option"]-1], dict(id=key, route="tile", rows=2, warps=4))
+        self.assertFalse(regions.advice(matches, [dict(id=key, route="native")]))
+        for change in [dict(evidence="selection"),dict(region="ghost"),dict(code="eval(x)"),
+                       dict(transforms=[dict(rows=3),dict(warps=4)]),
+                       dict(transforms=[dict(rows=True),dict(warps=1)]),
+                       dict(transforms=list(reversed(answer["transforms"]))),dict(transforms=[dict(route="triton")])]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                regions.synthesis(dict(answer,**change),menu,history,cuts)
+        history.append(step)
+        with self.assertRaises(ValueError):
+            regions.synthesis(dict(answer,evidence="E2"),regions.options(
+                regions.legal(cuts,history,True),cuts,history),history,cuts)
+
+    def test_group_credit_and_complete_cost(self):
+        from benchmarks.counterfactual import contributions, delivery
+
+        gain=dict(outcome="confirmed_improvement",attempts=[dict(stats=dict(deltas_ms=[1.]))])
+        loss=dict(outcome="performance_regression",attempts=[dict(stats=dict(
+            deltas_ms=[-1.],threshold_ms=.1,candidate_ms=2))])
+        direct=[{"parent-x":gain},{"parent-x":loss}]
+        owners=dict(parent=set(),x={"agent","combined"})
+        verified=dict(agent="x",combined="x")
+        self.assertEqual(contributions(direct,owners,verified),{"model_only_proposed":1,"model_only_won":1})
+        owners["x"].add("grid")
+        self.assertEqual(contributions(direct,owners,verified)["shared_won"],1)
+        self.assertNotIn("shared_won",contributions(direct,owners,{}))
+        self.assertNotIn("shared_won",contributions([direct[0],{"parent-x":None}],owners,verified))
+        for ms,expected in ((10,16),(None,None)):
+            d=delivery(dict(verified=True,recheck_ms=ms,margins=[(1,1)]),5)
+            self.assertEqual(d["full_payback"],None if expected is None else expected+1)
+
+    def test_synthesis_resume_and_hidden_boundary(self):
+        from kernelagent.agent.regions import choose
+        from kernelagent.runtime import trials
+
+        plan=dict(version=7,agent="adaptive",limit=3,model="fake",runtime=dict(device="gpu"),
+                  timing=dict(rounds=3),expected_calls=100,shared="public",
+                  inputs=dict(selection="never-send-this",final="reserved-token"))
+        fact=dict(id="r",tiles=[2,4],block=512)
+        cuts={"r":dict(fact=fact,program={"anchor":0},routes=["triton"],weighted=None)}
+        obs=dict(action=dict(id="r",route="triton"),candidate="parent",local=dict(outcome="inconclusive"))
+        reply=ModelReply(json.dumps(dict(region="r",transforms=[dict(rows=2),dict(warps=1)],evidence="E1")),{})
+        for stage in ("reserved","answered"):
+            with self.subTest(stage=stage), TemporaryDirectory() as tmp, patch(
+                    "kernelagent.agent.regions.model_settings",return_value=model_settings(planner_model="fake")), patch(
+                    "kernelagent.agent.decision.bounded_complete",return_value=reply) as api:
+                if stage=="reserved":
+                    api.side_effect=InterruptedError
+                def attempt(calls):
+                    return choose(Path(tmp),plan,cuts,[obs],calls,144,False,trace=[])
+                with patch.object(trials,"save_result",side_effect=InterruptedError), self.assertRaises(InterruptedError):
+                    attempt([])
+                calls=[]
+                attempt(calls)
+                self.assertEqual(api.call_count,1)
+                self.assertEqual(calls[0]["status"],"validated" if stage=="answered" else "fallback")
+                self.assertEqual(call_metrics(calls)["model_durations_unknown"],int(stage=="reserved"))
+                for secret in ("never-send-this","reserved-token"):
+                    self.assertNotIn(secret,str(api.call_args))

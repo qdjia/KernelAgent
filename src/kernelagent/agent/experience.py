@@ -32,8 +32,8 @@ def signature(plan, cut):
                      output="return" if not cut["row"]["output"] else "intermediate",
                      escapes=len(cut["row"]["escapes"]), tolerance=[plan["timing"][k] for k in ("rtol","atol")])
     pattern = [[op,[v if isinstance(v,str) else "#" for v in args],dtype] for op,args,dtype in steps]
-    # v5 changes scheduling only. Code generation and timing match v4.
-    contract = 4 if plan["version"] == 5 else plan["version"]
+    # Reuse v4 signatures. Only schedules legal for the current region can transfer.
+    contract = 4 if plan["version"] in (5,6,7) else plan["version"]
     platform = fingerprint([plan["runtime"], plan["environment"], p["config"], plan["timing"], contract])
     return dict(platform=platform, family=fingerprint([semantics,pattern]), semantics=fingerprint([semantics,steps]),
                 layout=layout, kernels=fact["kernels"], elements=fact["elements"],
@@ -56,6 +56,7 @@ def observations(root, result):
         won = trial["id"] == result.get("selected")
         if outcome == "correctness_failed" and steps[-1]["check"].get("kind") != "numeric":
             continue
+        outcome = {"performance_regression":"regression","no_material_gain":"within_noise"}.get(outcome,outcome)
         if not won and outcome not in ("regression","correctness_failed","not_amortized","within_noise"):
             continue
         yield dict(source=source, candidate=trial["id"], signature=signature(plan,cuts[action["id"]]),
@@ -122,8 +123,11 @@ def retrieve(plan, cuts, records):
                 elif outcome == "correctness_failed" or kind == "exact" and (
                         outcome == "regression" or outcome == "not_amortized" and plan["expected_calls"] <= record["horizon"]):
                     priority = "defer"
+            config = record["config"]
+            if plan["version"] >= 7 and config == {"route": "tile2"}:
+                config = dict(route="tile", rows=2, warps=4)
             matches.setdefault(key, []).append(dict(evidence=digest, match=kind, factor=factor, priority=priority,
-                config=record["config"], outcome=record["outcome"], elements=old["elements"], width=old["width"],
+                config=config, outcome=record["outcome"], elements=old["elements"], width=old["width"],
                 cost_ms=record["cost_ms"]))
     for items in matches.values():
         if plan["version"] >= 5:

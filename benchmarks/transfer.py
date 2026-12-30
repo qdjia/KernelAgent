@@ -8,6 +8,7 @@ from kernelagent.agent.experience import observations, retrieve, store
 from kernelagent.agent.discovery import SCENES, TIMING, verify
 from kernelagent.agent.model_api import model_settings
 from kernelagent.benchmarking.pair import fingerprint
+from kernelagent.evidence.portfolio import verify_manifest
 from kernelagent.optimization.regions import opportunities
 from kernelagent.runtime.trials import cached, read_checkpoint
 
@@ -165,6 +166,8 @@ def summarize(root):
     expected = dict(design=fingerprint(d), arms=list(ARMS[:2] if local else ARMS), model=model)
     if (not local and not model) or (explicit and protocol != expected):
         raise ValueError("study protocol mismatch")
+    if not explicit:
+        verify_manifest(root.resolve())
     records = snapshot(root)
     tasks = d["tasks"] | numeric()
     totals, ratios = {}, {}
@@ -197,8 +200,8 @@ def summarize(root):
                           preferred=int("first" in exp), early_stop=int(bool(exp.get("early_stop"))),
                           first_correct=int(first.get("local",{}).get("passed",False)),
                           first_gain=int(first.get("local",{}).get("outcome")=="passed"),
-                          first_won=int(bool(first) and first["candidate"]==r.get("selected")),
-                          confirmed=int("first" in exp and first["candidate"]==r.get("selected")))
+                          first_won=int(counts["rebuilt"] and bool(first) and first["candidate"]==r.get("selected")),
+                          confirmed=int(counts["rebuilt"] and "first" in exp and first["candidate"]==r.get("selected")))
             if name.startswith("numeric-"):
                 labels = ["numeric-"+arm]
             elif name in d["order"] and arm in ARMS[:2]:
@@ -209,7 +212,7 @@ def summarize(root):
                 labels = [arm]
             for label in labels:
                 totals.setdefault(label,Counter()).update(counts)
-                if r["recommended"]:
+                if counts["rebuilt"]:
                     ratios.setdefault(label,[]).append(ratio)
             print(name, arm, r["reason"], "deployment",round(ratio,3), "payback",payback,
                   "pairs", counts["pairs"], "ms",round(counts["total_ms"]),

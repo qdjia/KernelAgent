@@ -15,7 +15,7 @@ from kernelagent.runtime import inductor
 from kernelagent.runtime.deployment import isolated, validate_reply
 from kernelagent.runtime.inputs import load_entry
 from kernelagent.runtime.trials import (cached, check_candidate, freeze_text, measure_pairs, pair_schedule,
-                                        read_checkpoint, sysinfo, verify_check)
+                                        read_checkpoint, replay_files, sysinfo, verify_check)
 
 
 def metadata(values):
@@ -37,6 +37,8 @@ def entry(path, spec):
 
 def artifact(path, text, replay):
     if replay:
+        if replay_files.get() is not None:
+            replay_files.get().add(path)
         if path.read_bytes() != text.encode():
             raise ValueError(f"{path.name} differs from generated implementation")
     else:
@@ -151,11 +153,25 @@ def independent_process(folder, request, inputs, trial_dir=None):
         return isolated("program", dict(request, inputs=str(path), folder=temp))
 
 
-def final(folder, spec, plan, winner, inputs):
+def verified_rebuild(request, reply):
+    """Older discovery.rebuild receipts only retained checks after a failed reload."""
+    if reply.get("failure") == "validation" and "checks" in reply:
+        checks = reply["checks"]
+        if (set(checks) != {"visible", "selection", "final"} or all(c["passed"] for c in checks.values())
+                or set(reply) != {"failure", "checks"}):
+            raise ValueError("inconsistent failed rebuild")
+        for check in checks.values():
+            verify_check({}, check, request["timing"])
+        return False
+    validate_reply("program", request, reply, None)
+    return "failure" not in reply and all(c["passed"] for c in reply["checks"].values())
+
+
+def final(folder, spec, plan, winner, inputs, *, separate=False):
     key = fingerprint([plan, winner])
     request = dict(identity=key, spec=spec, timing=plan["timing"], runtime=plan["runtime"])
 
-    path = folder/"deployment.json"
+    path = (folder/winner["id"] if separate else folder)/"deployment.json"
     if inputs:
         result = cached(path, key, lambda: independent_process(folder, request, inputs, folder/winner["id"]))[0]
     else:
