@@ -44,7 +44,7 @@ def design(model, records, version=9):
     )
 
 
-def round_robin(path, state, protocol, records):
+def round_robin(path, state, protocol, records, *, decide=None):
     """Seal all intentions before executing the union. History follows each arm, never the physical cache."""
     live = bool(state["inputs"])
     parent, public = cf.observe(path, state)
@@ -90,10 +90,11 @@ def round_robin(path, state, protocol, records):
                 memory=memory,
                 trace=trace,
             )
-            audit = next((c for c in p["calls"] if c["turn"] == turn), None)
+            receipts = [c for c in p["calls"] if abs(c["turn"]) == turn]
+            audit = receipts[-1] if receipts else None
             if arm == "combined" and audit and memory.get("exposed"):
                 exposed = True
-            if audit and audit["source"] != "real_api":
+            if any(c["source"] != "real_api" for c in receipts):
                 raise ValueError("simulated model not allowed")
             key = None
             if action and action["route"] != "stop":
@@ -109,7 +110,7 @@ def round_robin(path, state, protocol, records):
                 decision=trace,
                 key=key,
                 executed=action,
-                audit=fingerprint(audit),
+                audit=fingerprint(receipts if protocol["version"] >= 10 else audit),
                 parent=history[-1]["candidate"],
             )
             proposals[arm] = step
@@ -124,8 +125,11 @@ def round_robin(path, state, protocol, records):
         p["valid"] = all(c["status"] == "validated" for c in p["calls"])
     all_actions = {first: public["observation"]["action"]}
     all_actions.update({s["key"]: s["executed"] for p in arms.values() for s in p["trace"] if s["key"]})
-    cf.screen(path, state, arms, trials, all_actions)
-    choices, deployments = cf.decisions(path, state, arms, trials)
+    if decide:
+        choices, deployments = decide(path, state, arms, trials, all_actions)
+    else:
+        cf.screen(path, state, arms, trials, all_actions)
+        choices, deployments = cf.decisions(path, state, arms, trials)
     return dict(
         policies=arms,
         actions=all_actions,
@@ -215,7 +219,14 @@ def fixed(root, protocol, assets=None, index=0):
     measured = trials[target]
     if all("entry" in stage["rows"] and stage["rows"]["entry"]["pairs"] for stage in measured.values()):
         winner = dict(id=target, entry={s:t["rows"]["entry"]["attempts"][0] for s,t in measured.items()})
-        status = cf.program.validate_delivery(path,state["spec"],plan,winner,state["inputs"],inspect_only=True)
+        action = decisions["agent"]["executed"]
+        cut = state["cuts"][action["id"]]
+        cases, _ = discovery.boundary(path, cut, None, fingerprint([plan, action["id"]]))
+        # v8/v9 did not record a platform ordinal. Check against the independent local trace.
+        device = measured["visible"]["rows"]["local"]["attempts"][0]["check"]["execution"]["trace"][-1]["device"]
+        expected = discovery.launch_contract(dict(plan, device_index=device), state["spec"], cut, action, cases)
+        status = cf.program.validate_delivery(path,state["spec"],plan,winner,state["inputs"],
+                                              inspect_only=True, launches=expected)
         eligible,reason = cf.select([target],trials,state["observations"])
         print("fixed diagnostic",status,reason,"qualified",
               bool(eligible and status["verified"] and status["reason"]=="passed"),flush=True)

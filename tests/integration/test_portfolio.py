@@ -279,3 +279,86 @@ class PortfolioTests(unittest.TestCase):
                 self.assertIsNone(result["recheck_ms"])
                 self.assertIsNone(cf.delivery(result,10)["delivery_ms"])
                 self.assertEqual(result,cf.deploy(path,dict(state,inputs=None),key,data[key]))
+
+    def test_identical_wrong_deploy_and_rebuild_do_not_prove_a_launch(self):
+        import ast
+        import json
+        from copy import deepcopy
+        from zipfile import ZipFile
+        from kernelagent.runtime import dispatch, program
+        from kernelagent.runtime.deployment import validate_reply
+
+        with ZipFile("portfolio/verified.zip") as archive:
+            folder = "fixed/552d3a6ca02289d62b2a/"
+            plan = json.loads(archive.read("fixed/plan.json"))["result"]
+            tree = ast.parse(archive.read(folder+"experiment.py"))
+            symbol = next(n.name for n in tree.body if isinstance(n, ast.FunctionDef) and n.decorator_list)
+            cases = {name: dict(args=list(reversed(args))) for name, args in plan["inputs"].items()}
+            # Independent local observation, not either of the deployment receipts.
+            local = json.loads(archive.read(folder+"local/0/visible.json"))["result"]
+            expected = dispatch.contract(symbol, cases, local["execution"]["trace"][-1]["device"])
+            original, rebuild = [json.loads(archive.read(folder+name+".json"))["result"]
+                                 for name in ("deployment", "recheck")]
+        request = dict(launches=expected, symbols=[symbol], fx=False,
+                       identity=original["identity"], timing=plan["timing"])
+        self.assertTrue(program.verified_rebuild(request, rebuild))
+        for field, wrong in (("device", 3), ("grid", [1,1,1]), ("block", [32,1,1]), ("name","other")):
+            with self.subTest(field=field):
+                for receipt in deepcopy((original, rebuild)):
+                    row = receipt["checks"]["final"]["dispatch"][-1]
+                    row["work"][0][field] = wrong
+                    if field == "device":
+                        row["device"] = wrong
+                    with self.assertRaisesRegex(ValueError, "unconfirmed deployment"):
+                        validate_reply("program",request,receipt,None)
+
+    def test_confirmation_is_bounded_sealed_and_replayable(self):
+        from unittest.mock import patch
+        from zipfile import ZipFile
+        from benchmarks import confirmation as study, synthesis
+        from kernelagent.benchmarking import confirmation
+        from kernelagent.runtime.trials import read_checkpoint
+
+        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/confirmation.zip") as archive:
+            root = Path(tmp)
+            for name in archive.namelist():
+                if name.startswith("controls/gemma/"):
+                    archive.extract(name,root)
+            path = root/"controls/gemma"
+            key, = study.CONTROLS["gemma"]
+            folder = path/key
+            freeze = read_checkpoint(folder/"freeze.json")
+            protocol = dict(version=10, timing=study.discovery.TIMING, calls=100000, keys=[key])
+            state = study.cf.prepare(path, synthesis.tasks()["gemma"], protocol, None)
+            args = (path, state["spec"], state["plan"], key, freeze["action"], freeze["launches"], freeze["selection"])
+            with patch.object(confirmation.subprocess,"run",side_effect=AssertionError):
+                result = confirmation.confirm(*args, {}, diagnostic=True)
+                self.assertNotEqual(result["reason"], "passed")
+                self.assertEqual(result["pairs"], freeze["pairs"])
+                # Crash after the worker sealed all samples but before parent wall accounting.
+                (folder/"confirm/1/wall.json").unlink()
+                resumed = confirmation.confirm(*args, {"resident":True}, diagnostic=True)
+                self.assertIsNone(resumed["wall_ms"])
+                self.assertEqual(result["reason"], resumed["reason"])
+                self.assertEqual(resumed, confirmation.confirm(*args, None, diagnostic=True))
+                with (folder/"experiment.py").open("a") as f:
+                    f.write("# changed after freeze")
+                with self.assertRaisesRegex(ValueError, "freeze.json"):
+                    confirmation.confirm(*args, None, diagnostic=True)
+
+    def test_public_release_replays_from_independent_measurements(self):
+        from contextlib import redirect_stdout
+        from zipfile import ZipFile
+        from benchmarks import counterfactual as cf
+
+        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/confirmation.zip") as archive:
+            archive.extractall(tmp)
+            with redirect_stdout(None):
+                rows = cf.study(Path(tmp))
+            self.assertFalse(any(r["deployed"] for r in rows["swiglu"].values()))
+            self.assertEqual(rows["prenorm"]["agent"]["reason"], "measurement_unstable")
+            agent = rows["transfer"]["agent"]
+            self.assertTrue(agent["deployed"] and agent["model_authored"])
+            self.assertEqual(agent["fallbacks"], 0)
+            self.assertNotEqual(agent["primary"], rows["transfer"]["grid"]["primary"])
+            self.assertGreater(agent["full_payback"], agent["payback"])

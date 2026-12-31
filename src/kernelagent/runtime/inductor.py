@@ -158,7 +158,8 @@ def prepare(base, candidate, args, settings, identity):
         check = check_candidate(base, compiled.fn, args, settings, first=first)
         if check["passed"] and settings.get("scoped"):
             phase = "confirmation"
-            evidence = dispatch.observe(compiled.fn, args, [kernel] if kernel else [], not kernel, exact=True)
+            evidence = dispatch.observe(compiled.fn, args, [kernel] if kernel else [], not kernel, exact=True,
+                                        bind="device_index" in settings["case"])
             record["trace"] = evidence
             if len(evidence) == 2:
                 record["empty_trace_ms"] = evidence[0]["ms"]
@@ -275,7 +276,9 @@ def probe(env):
 
 def execution_issue(record, kernel, case):
     trace = record["trace"]
-    kind = dispatch.validate(trace, [kernel] if kernel else [], not kernel, exact=True)
+    expected = (dict(device=case["device_index"], work={}, compiled=not kernel)
+                if "device_index" in case else None)
+    kind = dispatch.validate(trace, [kernel] if kernel else [], not kernel, exact=True, expected=expected)
     if (record["kernels"] != len(trace[-1].get("work", []))
             or type(record["witness_count"]) is not int
             or record["witness_count"] != len(witness_indices(case)[:MAX_WITNESSES])

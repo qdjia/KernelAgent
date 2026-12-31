@@ -53,11 +53,12 @@ def classify(result):
     }.get(outcome, outcome)
 
 
-def compare(folder, plan, scene, left, right, live=None, *, legacy=False, local=None, observations=None):
+def compare(folder, plan, scene, left, right, live=None, *, legacy=False, local=None, observations=None,
+            diagnostic_retry=True):
     case = local["case"] if local else dict(args=plan["inputs"][scene])
     binding = dict(candidate_id=right, reference=left, plan=fingerprint(plan))
     attempts = []
-    for i in range(1 if legacy else 1 + POLICY["repeats"]):
+    for i in range(1 if legacy or not diagnostic_retry else 1 + POLICY["repeats"]):
         result, data = program.compare(
             folder / str(i),
             scene,

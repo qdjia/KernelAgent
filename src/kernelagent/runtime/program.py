@@ -57,6 +57,8 @@ def patch(folder, source, text, replay):
 
 
 def compare(folder, scene, plan, binding, case, live=None, *, kernel=None, compiled=False):
+    if plan["version"] >= 10:
+        case = dict(case, device_index=plan["device_index"])
     timing = plan["timing"]
     binding = dict(binding, scenario=scene, interval=dict(calls_per_sample=timing["block_size"]))
     if compiled:
@@ -124,11 +126,18 @@ def request_for(folder, spec, plan, identity):
         symbols = [f.name for f in tree.body if isinstance(f, ast.FunctionDef)
                    and any(ast.unparse(d) == "triton.jit" for d in f.decorator_list)]
         fx = any(isinstance(n, ast.Call) and ast.unparse(n.func) == "torch.compile" for n in ast.walk(tree))
+        if "launches" in plan:
+            request["launches"] = plan["launches"]
+            if any(set(row["work"]) != set(symbols) or row["compiled"] != fx
+                   for row in request["launches"].values()):
+                raise ValueError("launch contract differs from generated source")
+        elif plan["version"] >= 10:
+            raise ValueError("missing launch contract")
         request.update(source=fingerprint(code), symbols=symbols, fx=fx, input_specs=plan["inputs"])
     return request
 
 
-def deploy(folder, spec, inputs, timing, identity, runtime, *, source=None, symbols=None, fx=False, input_specs=None):
+def deploy(folder, spec, inputs, timing, identity, runtime, *, source=None, symbols=None, fx=False, input_specs=None, launches=None):
     """Run the delivered module in a clean Python process, including one independent Final."""
     import torch
     import importlib.util
@@ -150,6 +159,8 @@ def deploy(folder, spec, inputs, timing, identity, runtime, *, source=None, symb
     setup = (perf_counter()-start)*1000
     with torch.no_grad():
         for name, args in torch.load(inputs, weights_only=True).items():
+            if launches and any(x.device.index != launches[name]["device"] for x in args):
+                return dict(failure="input_mismatch", scenario=name)
             if input_specs and metadata(args) != input_specs[name]:
                 return dict(failure="input_mismatch", scenario=name)
             first[name] = []
@@ -161,8 +172,8 @@ def deploy(folder, spec, inputs, timing, identity, runtime, *, source=None, symb
                 first[name].append((perf_counter()-start)*1000)
             check = checks[name] = check_candidate(original, candidate, args, timing)
             if check["passed"] and (symbols or fx):
-                check["dispatch"] = dispatch.observe(candidate, args, symbols, fx)
-                issue = dispatch.validate(check["dispatch"], symbols, fx)
+                check["dispatch"] = dispatch.observe(candidate, args, symbols, fx, bind=bool(launches))
+                issue = dispatch.validate(check["dispatch"], symbols, fx, expected=launches and launches[name])
                 if issue:
                     return dict(failure="execution", kind=issue, scenario=name)
     return dict(identity=identity, checks=checks, first_ms=first, setup_ms=setup)
@@ -194,8 +205,10 @@ def verified_rebuild(request, reply):
     return "failure" not in reply and all(c["passed"] for c in reply["checks"].values())
 
 
-def final(folder, spec, plan, winner, inputs, *, separate=False):
+def final(folder, spec, plan, winner, inputs, *, separate=False, launches=None):
     key = fingerprint([plan, winner])
+    if launches:
+        plan = dict(plan, launches=launches)
     request = request_for(folder/winner["id"], spec, plan, key)
 
     path = (folder/winner["id"] if separate else folder)/"deployment.json"
@@ -210,6 +223,8 @@ def final(folder, spec, plan, winner, inputs, *, separate=False):
         return result, "validation_failed"
     costs = entry_costs(winner, result, plan["expected_calls"], observed=True)
     adjusted = entry_costs(winner, result, plan["expected_calls"])
+    if not adjusted:
+        return dict(result, costs=costs), "diagnostic_only"
     outcome = "passed" if all(v and v["candidate_total_ms"] < v["baseline_total_ms"]
                               for v in adjusted.values()) else "not_amortized"
     return dict(result, costs=costs), outcome
@@ -239,17 +254,17 @@ def duration(path, key, live, start, minimum=0):
     return ms
 
 
-def validate_delivery(path, spec, plan, winner, inputs, *, inspect_only=False):
+def validate_delivery(path, spec, plan, winner, inputs, *, inspect_only=False, launches=None):
     """Separate cold deployment and rebuild receipts. An interrupted timer stays unknown."""
     folder = path / winner["id"]
     start = None if (folder / "deployment.json").exists() else perf_counter()
-    result, reason = final(path, spec, plan, winner, inputs, separate=True)
+    result, reason = final(path, spec, plan, winner, inputs, separate=True, launches=launches)
     ms = duration(folder / "deploy-wall.json", fingerprint(result), inputs, start)
     status = dict(reason=reason, verified=False, wall_ms=ms, recheck_ms=0)
     if plan["version"] >= 8:
         status["identity"] = fingerprint([plan, winner])
-    if reason == "passed" or inspect_only and reason == "not_amortized":
-        request = request_for(folder, spec, plan, result["identity"])
+    if reason == "passed" or inspect_only and reason in ("not_amortized", "diagnostic_only"):
+        request = request_for(folder, spec, dict(plan, launches=launches) if launches else plan, result["identity"])
         file = folder / "recheck.json"
         digest = fingerprint(result)
         start = None if file.exists() else perf_counter()
@@ -261,15 +276,15 @@ def validate_delivery(path, spec, plan, winner, inputs, *, inspect_only=False):
             verified=verified_rebuild(request, reply),
             failure=reply.get("failure"),
         )
-        if status["verified"] and request.get("symbols"):
+        if status["verified"] and request.get("symbols") and "launches" not in request:
             # Independent processes can use different streams. The same input and
             # generated wrapper must still launch the same Triton specialization.
-            def launches(receipt):
+            def observed(receipt):
                 return {scene: [(e["name"], e["grid"], e["block"]) for e in check["dispatch"][-1]["work"]
                                 if e["name"] in request["symbols"]]
                         for scene, check in receipt["checks"].items()}
 
-            if launches(result) != launches(reply):
+            if observed(result) != observed(reply):
                 status.update(verified=False, failure="dispatch_mismatch")
         if status["verified"] and reason == "passed":
             costs = entry_costs(winner, result, plan["expected_calls"])

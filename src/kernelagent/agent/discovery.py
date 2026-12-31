@@ -12,10 +12,10 @@ from kernelagent.agent.regions import OFFLINE, attribution, choose
 from kernelagent.agent.search import baseline_drift
 from kernelagent.analysis import regions
 from kernelagent.analysis.graph import valid_time
-from kernelagent.benchmarking import costs, reliability
+from kernelagent.benchmarking import confirmation, costs, reliability
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.optimization.regions import implementation, opportunities, splice
-from kernelagent.runtime import inductor, program
+from kernelagent.runtime import dispatch, inductor, program
 from kernelagent.runtime.inputs import (inputs_for, load_entry, profile_entry, validate_inputs, witness_plan)
 from kernelagent.runtime.intake import specification
 from kernelagent.runtime.trials import cached, check_candidate, freeze_text, label_profile, read_checkpoint, sysinfo
@@ -26,7 +26,7 @@ SCENES = ("visible", "selection", "final")
 
 
 def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
-        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=9):
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=10):
     begin = perf_counter()
     import torch
 
@@ -61,6 +61,10 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
                     plan["budget"] = 2 + unit * (1 + reliability.POLICY["repeats"]) * (4 * limit + 2)
                 if plan["budget"] < 2 + unit * (1 + reliability.POLICY["repeats"]):
                     raise ValueError("reserve two calibration pairs and one complete comparison with retry")
+            if version >= 10:
+                plan["device_index"] = torch.cuda.current_device()
+                if pair_budget is None:
+                    plan["budget"] += confirmation.budget(timing)
             if version >= 4:
                 plan["memory"] = memory is not None
             if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
@@ -142,6 +146,32 @@ def boundary(root, cut, inputs, context):
     return {c["name"]:c for c in cases}, values
 
 
+def launch_contract(plan, spec, cut, action, cases):
+    """Bind actual prefix values to input ports and the regenerated implementation."""
+    from kernelagent.optimization.reduction import shapes_for
+
+    program_spec = cut["program"]
+    _, symbol = implementation(cut, action)
+    if set(cases) != set(SCENES):
+        raise ValueError("incomplete cut boundary")
+    for scene, case in cases.items():
+        ports = dict(zip(spec["names"], plan["inputs"][scene], strict=True))
+        args = case["args"]
+        for name, dtype, arg in zip(cut["row"]["inputs"], program_spec["dtypes"], args, strict=True):
+            if (arg["dtype"] != dtype or arg["device"] != "cuda" or arg.get("layout", "contiguous") != "contiguous"
+                    or name in ports and ports[name] != arg):
+                raise ValueError("cut input differs from entry contract")
+        if symbol:
+            if "anchor" in program_spec:
+                shapes = shapes_for(args[program_spec["anchor"]]["shape"])
+                expected = [shapes[role] for role in program_spec["scopes"][:len(args)]]
+            else:
+                expected = [args[0]["shape"]] * len(args)
+            if [arg["shape"] for arg in args] != expected:
+                raise ValueError("inconsistent launch input shapes")
+    return dispatch.contract(symbol, cases, plan["device_index"], compiled=action["route"] == "inductor")
+
+
 def evidence(result, version):
     public = {k:result[k] for k in ("outcome", "gpu_ms", "pairs")}
     check = result["check"]
@@ -192,6 +222,8 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         hints = dict(snapshot)
     unit = plan["timing"]["rounds"]*3
     remaining = plan["budget"]
+    independent_gate = plan["version"] >= 10
+    reserve = confirmation.budget(plan["timing"]) if independent_gate else 0
     reliable = plan["version"] >= 7
     if reliable:
         if plan["measurement"] != reliability.POLICY:
@@ -205,6 +237,7 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
     calls, history, trials = [], [], []
     boundaries, drift, patches = {}, {}, {}
     blocked = False
+    drifted = set()
     first_correct = None
 
     def test(t, phase, scene):
@@ -250,7 +283,10 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
             group.append(dict(measurements=measurements))
         t[phase][scene] = result
         remaining -= result["pairs"]
-        blocked |= baseline_drift(group) or result["outcome"] == "measurement_path_changed"
+        if baseline_drift(group):
+            drifted.add(scope)
+            blocked |= not independent_gate
+        blocked |= result["outcome"] == "measurement_path_changed"
         return passed(result)
 
     def join(t, actions):
@@ -260,19 +296,22 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         return test(t, "entry", "visible")
 
     def passed(record):
+        if independent_gate and record:
+            return confirmation.promising(record)
         return record.get("outcome") == ("confirmed_improvement" if reliable else "passed")
 
     stop = "candidate_limit"
     # Reserve Selection for every promising path before offering another Visible experiment.
-    reserved = 0
+    reserved = reserve if remaining >= 4*unit + reserve else 0
     for _ in range(plan["limit"]):
-        if remaining-reserved < unit:
+        if remaining-reserved < unit or independent_gate and history and remaining-reserved < 4*unit:
             stop = "pair_budget"
             break
         action = choose(root, plan, cuts, history, calls, remaining-reserved, replay, memory=hints, trace=trace)
         if not action or action["route"] == "stop":
             stop = "agent_stop" if action else "no_more_routes"
-            if trace and trace[-1]["reason"] in ("visible_entry_passed","cannot_validate_entry"):
+            if trace and trace[-1]["reason"] in ("visible_entry_passed", "cannot_validate_entry",
+                                                "remaining_savings_below_spend"):
                 stop = trace[-1]["reason"]
             if hints and hints.get("early_stop"):
                 stop = "retested_entry_passed"
@@ -282,15 +321,15 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         key = fingerprint([action, code])[:20]
         parent = history[-1]["candidate"] if history else None
         if plan["version"] >= 3:
-            parent = next((c["output"].get("parent") for c in calls
-                           if c["turn"] == len(history)+1 and "output" in c), None)
+            parent = next((c["output"].get("parent") for c in reversed(calls)
+                           if abs(c["turn"]) == len(history)+1 and "output" in c), None)
         trial = dict(id=key, parent=parent, action=action, local={}, entry={})
         trials.append(trial)
         local_gain = test(trial, "local", "visible")
         if begin is not None and first_correct is None and trial["local"]["visible"]["check"]["passed"]:
             first_correct = (perf_counter()-begin)*1000
         record = evidence(trial["local"]["visible"], plan["version"])
-        if local_gain and not blocked and remaining-reserved >= 3*unit and join(trial, [action]):
+        if local_gain and not blocked and remaining-max(reserved, reserve) >= 3*unit and join(trial, [action]):
             reserved += 2*unit
         public = dict(action=action, candidate=key, local=record, gpu_ms=record["gpu_ms"])
         if trial["entry"]:
@@ -343,11 +382,36 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
                   public=history, reason="global_instability" if blocked else "no_confirmed_entry")
     if reliable:
         result["pilot"] = pilot
+    if independent_gate:
+        result["exploration_drift"] = sorted(drifted)
+        if blocked:
+            result["reason"] = "measurement_path_changed"
+        elif not winners:
+            result["reason"] = "pair_budget" if stop == "pair_budget" else "no_promising_entry"
     if winners and not blocked:
-        winner = max(winners, key=lambda t:min(r["score"] for r in t["entry"].values()))
+        winner = max(winners, key=lambda t:min(r["stats"]["speedup"] if independent_gate else r["score"]
+                                               for r in t["entry"].values()))
         # Only copy a deployment into the public root after independent validation.
         with execution_lock(GPU) if live else nullcontext():
-            if plan["version"] >= 8:
+            if independent_gate:
+                actions = [r["action"] for r in trials if r["id"] in winner.get("parents", [winner["id"]])]
+                launches = {}
+                for action in actions:
+                    key = action["id"]
+                    contracts = launch_contract(plan, spec, cuts[key], action, boundaries[key][0])
+                    for name, contract in contracts.items():
+                        scene = launches.setdefault(name, dict(device=contract["device"], work={}, compiled=False))
+                        scene["work"].update(contract["work"])
+                        scene["compiled"] |= contract["compiled"]
+                confirmed = confirmation.confirm(root, spec, plan, winner["id"], actions, launches,
+                                                 fingerprint([seal, trials]), inputs)
+                result["confirmation"] = confirmed
+                result["used_pairs"] += confirmed["pairs"]
+                if result["used_pairs"] > plan["budget"]:
+                    raise ValueError("confirmation exceeded pair budget")
+                reason = confirmed["reason"]
+                deployment = confirmed.pop("deployment", None)
+            elif plan["version"] >= 8:
                 deployment = program.validate_delivery(root, spec, plan, winner, inputs)
                 reason = deployment["reason"]
                 if reason == "passed" and not deployment["verified"]:
@@ -357,7 +421,9 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         if reason == "passed":
             program.patch(root, plan["source"], patches[winner["id"]], replay)
             result["selected"] = winner["id"]
-        result.update(deployment=deployment, reason=reason, recommended=reason == "passed")
+        if deployment is not None:
+            result["deployment"] = deployment
+        result.update(reason=reason, recommended=reason == "passed")
     if trace is not None:
         result["first_correct_ms"] = first_correct
     if plan["version"] >= 3:
@@ -377,7 +443,7 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9)
+    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9, 10)
             or (plan["version"] >= 4 and type(plan.get("memory")) is not bool)
             or (plan["version"] < 4 and "memory" in plan)
             or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
@@ -412,6 +478,11 @@ def verify(root):
                        for stage in ("local", "entry") for v in t.get(stage, {}).values())
     if plan["version"] >= 7:
         minimum += result["pilot"]["gpu_ms"]
+    if "confirmation" in result:
+        wall = result["confirmation"]["wall_ms"]
+        if wall is None and saved["total_ms"] is not None:
+            raise ValueError("unknown confirmation duration")
+        minimum += wall or 0
     if plan["version"] >= 8:
         result["economics"] = delivery_costs(result)
         if "deployment" in result:
@@ -453,6 +524,8 @@ def rebuild(root, captured=None):
     spec = regions.parse(plan["source"], plan["entry"], normalize=True)[0]
     timing = dict(plan["timing"], block_size=result["pilot"]["block"]) if "pilot" in result else plan["timing"]
     identity = result["deployment"]["identity"]
+    if "confirmation" in result:
+        plan = dict(plan, launches=result["confirmation"]["launches"])
     request = program.request_for(root, spec, dict(plan, timing=timing), identity)
     confirmation = program.independent_process(root, request, inputs)
     if "failure" not in confirmation and not all(c["passed"] for c in confirmation["checks"].values()):

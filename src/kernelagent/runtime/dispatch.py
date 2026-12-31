@@ -1,6 +1,7 @@
 """Compact Kineto launch receipts. No CUDA or compiler imports during replay."""
 
 import json
+from contextlib import contextmanager
 from time import perf_counter
 
 from kernelagent.analysis.activity import capture_trace, export_trace
@@ -95,7 +96,7 @@ def verdict(receipt, symbols, fx, *, exact=False):
         return "backend_fallback"
 
 
-def observe(fn, args, symbols, fx, *, exact=False):
+def observe(fn, args, symbols, fx, *, exact=False, bind=False):
     import torch
 
     # Warm the activity buffer outside the tagged invocation. These bookends
@@ -110,7 +111,7 @@ def observe(fn, args, symbols, fx, *, exact=False):
             for _ in range(PRIME):
                 guard.add_(1)
             torch.cuda.synchronize()
-            with torch.profiler.record_function(LABEL):
+            with observe_graphs(fx and bind) as graphs, torch.profiler.record_function(LABEL):
                 fn(*args)
             guard.add_(1)
             torch.cuda.synchronize()
@@ -119,6 +120,8 @@ def observe(fn, args, symbols, fx, *, exact=False):
             if failure
             else extract(json.loads(export_trace(trace))["traceEvents"], device)
         )
+        if fx and bind and not failure:
+            row["artifacts"] = graphs
         row["prime"] = PRIME
         row["ms"] = (perf_counter() - start) * 1000
         attempts.append(row)
@@ -127,7 +130,7 @@ def observe(fn, args, symbols, fx, *, exact=False):
     return attempts
 
 
-def validate(attempts, symbols, fx, *, exact=False):
+def validate(attempts, symbols, fx, *, exact=False, expected=None):
     if not 1 <= len(attempts) <= 2 or any(not valid_time(r["ms"]) for r in attempts):
         raise ValueError("invalid confirmation budget")
     for row in attempts:
@@ -148,7 +151,8 @@ def validate(attempts, symbols, fx, *, exact=False):
     for row in attempts[:-1]:
         if verdict(row, symbols, fx, exact=exact) not in ("empty_trace", "execution_unconfirmed"):
             raise ValueError("unexpected dispatch retry")
-    return verdict(attempts[-1], symbols, fx, exact=exact)
+    issue = verdict(attempts[-1], symbols, fx, exact=exact)
+    return issue or (mismatch(attempts[-1], expected) if expected else None)
 
 
 def schedule(kernel, case):
@@ -161,3 +165,63 @@ def schedule(kernel, case):
         block = launch_block(kernel)
         grid = -(-prod(case["args"][0]["shape"]) // block)
     return [grid, 1, 1], [warps(kernel) * 32, 1, 1]
+
+
+def contract(symbol, cases, device, *, compiled=False):
+    """Derive launch geometry from the emitted specialization and frozen cut inputs."""
+    if type(device) is not int or device < 0:
+        raise ValueError("invalid CUDA ordinal")
+    scenes = {}
+    for scene, case in cases.items():
+        work = {}
+        if symbol:
+            grid, block = schedule(symbol, case)
+            work[symbol] = dict(grid=grid, block=block)
+        scenes[scene] = dict(device=device, work=work, compiled=compiled)
+    return scenes
+
+
+def mismatch(row, expected):
+    if row["device"] != expected["device"]:
+        return "dispatch_mismatch"
+    for event in row["work"]:
+        geometry = expected["work"].get(event["name"])
+        if geometry and any(event[k] != v for k, v in geometry.items()):
+            return "dispatch_mismatch"
+    if expected["compiled"]:
+        graphs = row.get("artifacts")
+        if not graphs or len(graphs) != 1:
+            return "backend_fallback"
+        graph = graphs[0]
+        keys = {e["correlation"]: e["fx"] for e in row["launches"] if e["fx"]}
+        actual = [e["name"] for e in row["work"] if e["correlation"] in keys]
+        if (not graph["key"] or set(keys.values()) != {graph["key"]}
+                or not graph["symbols"] or sorted(actual) != sorted(graph["symbols"])):
+            return "dispatch_mismatch"
+
+
+@contextmanager
+def observe_graphs(enabled):
+    """Inspect the callable independently of Kineto. Outside all CUDA Events intervals."""
+    graphs = []
+    if not enabled:
+        yield graphs
+        return
+    import ast
+    from torch._inductor.output_code import CompiledFxGraph
+
+    original = CompiledFxGraph.__call__
+
+    def record(graph, *args, **kwargs):
+        # Only claim generated launches whose symbols are in the actual compiled wrapper.
+        symbols = [n.func.value.id for n in ast.walk(ast.parse(graph.source_code))
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "run" and isinstance(n.func.value, ast.Name)]
+        graphs.append(dict(key=graph._fx_graph_cache_key, symbols=symbols))
+        return original(graph, *args, **kwargs)
+
+    CompiledFxGraph.__call__ = record
+    try:
+        yield graphs
+    finally:
+        CompiledFxGraph.__call__ = original

@@ -59,13 +59,16 @@ def observations(root, result):
         outcome = {"performance_regression":"regression","no_material_gain":"within_noise"}.get(outcome,outcome)
         if not won and outcome not in ("regression","correctness_failed","not_amortized","within_noise"):
             continue
+        entry = None
+        if won:
+            entry = (min(r["stats"]["speedup"] for rep in result["confirmation"]["repeats"] for r in rep["rows"].values())
+                     if "confirmation" in result else min(s["score"] for s in trial["entry"].values()))
         yield dict(source=source, candidate=trial["id"], signature=signature(plan,cuts[action["id"]]),
                    config={k:v for k,v in action.items() if k != "id"}, horizon=plan["expected_calls"],
                    outcome="deployed" if won else outcome,
                    cost_ms=round(sum(s["gpu_ms"] + s["check"].get("execution",{}).get("elapsed_ms",0)
                                      for s in steps), 3),
-                   local=trial["local"]["visible"].get("score"),
-                   entry=min(s["score"] for s in trial["entry"].values()) if won else None)
+                   local=trial["local"]["visible"].get("score"), entry=entry)
 
 
 def store(path, records=(), *, forget=None):

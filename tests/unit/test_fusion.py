@@ -1050,3 +1050,66 @@ class SharedMeasurementTests(unittest.TestCase):
                 self.assertEqual(call_metrics(calls)["model_durations_unknown"],int(stage=="reserved"))
                 for secret in ("never-send-this","reserved-token"):
                     self.assertNotIn(secret,str(api.call_args))
+
+    def test_guided_correction_replays_and_never_credits_a_fallback(self):
+        from kernelagent.agent import regions
+
+        plan = dict(version=10, agent="adaptive", limit=3, model="fake", runtime=dict(device="gpu"),
+                    timing=dict(rounds=3), expected_calls=100000, shared="public",
+                    inputs=dict(selection="hidden", final="secret"))
+        cuts = dict(r=dict(fact=dict(id="r", tiles=[2], block=512, axis=-1),
+                           program=dict(anchor=0, visible=dict(width=505)), routes=["triton"], weighted=None))
+        obs = dict(action=dict(id="r", route="triton"), candidate="p", gpu_ms=1, local=dict(outcome="inconclusive"))
+        duplicate = dict(region="r", transforms=[dict(rows=1), dict(warps=4)], evidence="E1")
+        valid = dict(duplicate, transforms=[dict(rows=2), dict(warps=1)])
+        for correction in (valid, duplicate, dict(valid, evidence="Final")):
+            with self.subTest(reply=correction), TemporaryDirectory() as tmp, patch(
+                    "kernelagent.agent.regions.model_settings", return_value=model_settings(planner_model="fake")), patch(
+                    "kernelagent.agent.decision.bounded_complete",
+                    side_effect=[ModelReply(json.dumps(r), {}) for r in (duplicate, correction)]) as api:
+                for replay in (False, False, True):
+                    calls, trace = [], []
+                    chosen = regions.choose(Path(tmp), plan, cuts, [obs], calls, 144, replay, trace=trace)
+                    self.assertEqual(len(calls), 2)
+                    self.assertIn("duplicate", calls[0]["detail"])
+                    self.assertEqual(chosen["warps"], 1 if correction == valid else 4)
+                    self.assertEqual(trace[0]["proposed"] is None, correction != valid)
+                self.assertEqual(api.call_count, 2)
+                sent = api.call_args.args[-1]
+                self.assertEqual(sent["legal_now"]["r"]["rows"]["1"], [1, 2, 8])
+                self.assertIn("duplicate", sent["correction"])
+                for secret in ("hidden", "secret", "Final"):
+                    self.assertNotIn(secret, str(sent))
+
+    def test_only_independent_baselines_decide_stability(self):
+        from kernelagent.benchmarking import confirmation
+
+        def measurement(ms):
+            return dict(measurements=dict(visible=dict(baseline_ms=ms, quality=dict(status="stable"))))
+
+        row = dict(stats=dict(speedup=2, baseline_ms=2, candidate_ms=1), outcome="confirmed_improvement")
+        repeat = dict(rows=dict(visible=row, selection=row))
+        self.assertTrue(confirmation.promising(dict(row, outcome="measurement_unstable", check=dict(passed=True))))
+        for reason in ("execution_unconfirmed", "correctness_failed", "measurement_path_changed"):
+            self.assertFalse(confirmation.promising(dict(row, outcome=reason)))
+        self.assertEqual(confirmation.adjudicate([repeat]*2, [measurement(1),measurement(1)])[1], "confirmed")
+        self.assertEqual(confirmation.adjudicate([dict(repeat, interrupted=True), repeat], []),
+                         (None, "interrupted_measurement"))
+        self.assertEqual(confirmation.adjudicate([repeat]*2, [measurement(1),measurement(3)]), (None,"baseline_drift"))
+        with self.assertRaises(ValueError):
+            confirmation.adjudicate([repeat]*3, [])
+
+    def test_compiled_wrapper_matches_all_and_only_its_launches(self):
+        from kernelagent.runtime.dispatch import validate
+
+        expected = dict(device=2, work={}, compiled=True)
+        work = [dict(device=2, name=name, stream=7, correlation=i, grid=[3,1,1], block=[128,1,1],
+                     duration_us=4) for i, name in enumerate(("a","b"))]
+        row = dict(device=2, scopes=1, ms=1, kernels=2, work=work,
+                   launches=[dict(correlation=i, fx="frozen") for i in range(2)],
+                   artifacts=[dict(key="frozen", symbols=["a","b"])])
+        self.assertIsNone(validate([row], [], True, exact=True, expected=expected))
+        for field, change in (("fx","unrelated"), ("name","unrelated"), ("fx",None)):
+            bad = deepcopy(row)
+            bad["work" if field == "name" else "launches"][1][field] = change
+            self.assertTrue(validate([bad], [], True, exact=True, expected=expected))

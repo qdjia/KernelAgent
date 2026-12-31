@@ -129,12 +129,13 @@ def validate_reply(action, request, result, plan):
         if (not valid_time(result["setup_ms"]) or result["first_ms"].keys() != result["checks"].keys()
                 or any(len(times) != 2 or not all(map(valid_time, times)) for times in result["first_ms"].values())):
             raise ValueError("invalid entry setup or first call cost")
-        for check in result["checks"].values():
+        for name, check in result["checks"].items():
             verify_check({}, check, request["timing"])
             if check["passed"] and (request.get("symbols") or request.get("fx")):
                 from kernelagent.runtime.dispatch import validate
 
-                if validate(check["dispatch"], request["symbols"], request["fx"]):
+                if validate(check["dispatch"], request["symbols"], request["fx"],
+                            expected=request.get("launches", {}).get(name)):
                     raise ValueError("unconfirmed deployment execution")
         return
     if action == "probe":

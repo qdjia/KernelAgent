@@ -15,6 +15,7 @@ from kernelagent.agent.search import baseline_drift
 from kernelagent.benchmarking.costs import HORIZONS, delivery, net as economics, wall_sum
 from kernelagent.analysis.regions import parse
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
+from kernelagent.benchmarking.confirmation import seal
 from kernelagent.benchmarking.reliability import POLICY, calibrate, compare
 from kernelagent.evidence.portfolio import verify_manifest
 from kernelagent.optimization.regions import implementation, opportunities, splice
@@ -60,13 +61,6 @@ def design(model, records):
     )
 
 
-def seal(path, value, live):
-    expected = fingerprint(value)
-    stored = cached(path, expected, lambda: value)[0] if live else read_checkpoint(path)
-    if fingerprint(stored) != expected:
-        raise ValueError(f"changed frozen evidence: {path.name}")
-
-
 def prepare(root, task, protocol, assets, *, capture=open_ops.samples):
     spec, _, normalized, _ = parse(task["source"], normalize=True)
     live = bool(assets)
@@ -76,11 +70,13 @@ def prepare(root, task, protocol, assets, *, capture=open_ops.samples):
     source = task["source"]
     inputs = base = None
     if live:
+        import torch
         data = capture(task, assets)
         rows = data["captured"] if not task["cases"] else [inputs_for(c)[0] for c in task["cases"]]
         inputs = dict(zip(SCENES, rows, strict=True))
         plan = dict(
             version=protocol["version"],
+            **(dict(device_index=torch.cuda.current_device()) if protocol["version"] >= 10 else {}),
             entry=spec["entry"],
             source=source,
             runtime=sysinfo(),
@@ -735,6 +731,9 @@ def study(root, *, publish=None):
 
 def replay(root):
     protocol = read_checkpoint(root / "protocol.json")
+    if protocol["version"] == 10:
+        from benchmarks.confirmation import study as confirm_study
+        return confirm_study(root, protocol)
     records = adaptive.development()
     if protocol["version"] in (7, 8, 9):
         from benchmarks.synthesis import replay as replay_plans

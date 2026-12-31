@@ -129,7 +129,7 @@ def decode(value, menu, history, *, legacy=False):
 def attribution(result, trace=None):
     """Reconstruct decisions from public history, never from the policy label."""
     cuts = {r["id"]: r for r in result["regions"]}
-    calls = {c["turn"]:c for c in result["calls"]}
+    calls = {abs(c["turn"]):c for c in result["calls"]}
     history, records = [], []
     for i, step in enumerate(result["public"] + [None], 1):
         audit = calls.get(i)
@@ -243,6 +243,37 @@ COMPOSE = SYNTHESIS.replace('[{"rows":4},{"warps":2}]', '[{"rows":N},{"warps":W}
     "Compose transforms in order.", "Substitute legal integers for N and W. Compose transforms in order.")
 
 
+GUIDED = COMPOSE + """
+Only legal_now is selectable. Each rows/block group lists the remaining warps
+for that exact size. Use a single route transform for a non-launch backend.
+Padding counts are static estimates. Compare best entry saving times calls
+against measured GPU and planner time. Stop to submit the best viable entry
+for private screening, or stop without a viable entry to retain the original."""
+
+
+def search_space(cuts, menu, history):
+    spaces = {}
+    for key, cut in cuts.items():
+        fact = cut["fact"]
+        group = dict(routes=[], tried=[transforms(t["action"], cut) for t in history if t["action"]["id"] == key])
+        for action in menu:
+            if action["id"] != key:
+                continue
+            parts = transforms(action, cut)
+            if len(parts) == 1:
+                group["routes"].append(parts[0]["route"])
+                continue
+            (field, size), = parts[0].items()
+            group.setdefault(field, {}).setdefault(str(size), []).append(parts[1]["warps"])
+        if "block" in fact:
+            group["static"] = dict(padded_width=fact["block"], width=cut["program"]["visible"]["width"],
+                                   reduction_axis=fact["axis"])
+        elif "block" in group:
+            group["static"] = dict(padding={b: -fact["elements"] % int(b) for b in group["block"]})
+        spaces[key] = group
+    return spaces
+
+
 def transforms(action, cut):
     if action["route"] not in ("tile", "launch", "triton"):
         return [dict(route=action["route"])]
@@ -250,7 +281,7 @@ def transforms(action, cut):
     return [layout, dict(warps=action.get("warps", 4))]
 
 
-def synthesis(value, menu, history, cuts):
+def synthesis(value, menu, history, cuts, *, guided=False):
     """Resolve an ordered transform against graph-derived legal schedules, never code."""
     if not isinstance(value, dict):
         raise ValueError("expected a plan object")
@@ -269,6 +300,10 @@ def synthesis(value, menu, history, cuts):
         action = next((a for a in menu if a["id"] == key and
                        fingerprint(transforms(a, cuts[key])) == proposal), None)
         if not action:
+            if guided:
+                if any(t["action"]["id"] == key and transforms(t["action"], cuts[key]) == intent for t in history):
+                    raise ValueError("duplicate schedule: choose an untried group or stop")
+                raise ValueError("illegal schedule: use legal_now size then listed warps, or one available route")
             raise ValueError("duplicate or illegal transform schedule")
     i = next((i for i in reversed(range(len(history))) if history[i]["action"]["id"] == key), len(history)-1)
     if value.get("evidence") != f"E{i+1}":
@@ -340,6 +375,13 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
         state["reason"] = "initial_probe" if not history else "single_route" if len(menu) < 2 else "prior_fallback"
         return default
     costs = call_metrics(calls)
+    if version >= 10 and compose:
+        entries = [r["entry"] for r in history if "baseline_ms" in r.get("entry", {})]
+        spent = costs["model_ms"] + sum(r["gpu_ms"] for r in history)
+        best = max([0.] + [r["baseline_ms"] - r["candidate_ms"] for r in entries])
+        if entries and (max(r["baseline_ms"] for r in entries) - best) * plan["expected_calls"] <= spent:
+            state.update(reason="remaining_savings_below_spend", policy="budget", effective=None)
+            return None
     if mode == "cost-aware" and history and costs["model_ms"] > sum(t["gpu_ms"] for t in history):
         return default
     payload = dict(device=plan["runtime"]["device"], regions=[c["fact"] for c in cuts.values()],
@@ -365,6 +407,9 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
 
     if compose:
         prompt = COMPOSE if version >= 8 else SYNTHESIS
+        if version >= 10:
+            prompt = GUIDED
+            payload.update(legal_now=search_space(cuts, menu, history), spent_ms=spent, best_point_saving_ms=best)
         if correctable:
             payload["prior_rejection"] = prior_failure["detail"]
         payload["past"] = [dict(action=menu[h["option"]-1], outcome=h["outcome"], match=h["match"])
@@ -374,7 +419,7 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
 
     def check(value):
         if compose:
-            value = synthesis(value, menu, history, cuts)
+            value = synthesis(value, menu, history, cuts, guided=version >= 10)
         elif adaptive:
             value = revision(value, menu, history)
         elif version >= 3:
@@ -386,21 +431,29 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
                     if k not in ("hypothesis","risk") or isinstance(v,str)}
         return value
 
-    request = fingerprint([prompt, payload])
-    key = fingerprint([plan, turn, request])
-    path = root/f"decision-{turn}.json"
+    def query(number):
+        request = fingerprint([prompt, payload])
+        key = fingerprint([plan, number, request])
+        path = root/f"decision-{number}.json"
 
-    def ask():
-        settings = model_settings("planner", planner_calls=plan["limit"], timeout=75, max_tokens=768)
-        if settings["planner_model"] != plan["model"]:
-            raise ValueError("planner changed")
-        settings.update(request_sha256=request, retry_transient=False, region_protocol=version)
-        return audit_call(CallJournal(root/"calls.db", fingerprint(plan)), turn, "planner", settings, prompt,
-                          payload, check)
+        def ask():
+            settings = model_settings("planner", planner_calls=plan["limit"], timeout=75, max_tokens=768)
+            if settings["planner_model"] != plan["model"]:
+                raise ValueError("planner changed")
+            settings.update(request_sha256=request, retry_transient=False, region_protocol=version)
+            return audit_call(CallJournal(root/"calls.db", fingerprint(plan)), number, "planner", settings,
+                              prompt, payload, check)
 
-    audit = read_checkpoint(path, key) if replay else cached(path, key, ask)[0]
-    reply = checked_output(audit, request, turn, plan["model"])
-    calls.append(audit)
+        audit = read_checkpoint(path, key) if replay else cached(path, key, ask)[0]
+        calls.append(audit)
+        return audit, checked_output(audit, request, number, plan["model"])
+
+    audit, reply = query(turn)
+    if (compose and version >= 10 and not reply and audit.get("reason") in ("invalid_output", "invalid_facts")
+            and len(calls) < plan["limit"] and not any(c["turn"] < 0 for c in calls)):
+        payload = dict(payload, correction=audit["detail"])
+        # Negative turn numbers reserve a disjoint journal key for the one correction.
+        audit, reply = query(-turn)
     if reply is None:
         return default
     if compose:
