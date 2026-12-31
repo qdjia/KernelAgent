@@ -156,20 +156,76 @@ class PortfolioTests(unittest.TestCase):
 
         from benchmarks import counterfactual as cf
 
-        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/synthesis.zip") as z:
-            root = Path(tmp)
-            z.extractall(root)
-            with contextlib.redirect_stdout(io.StringIO()), patch(
-                    "kernelagent.agent.decision.ChatBackend.complete", side_effect=AssertionError):
-                rows = cf.study(root)
-            self.assertEqual(set(rows), {"gemma", "prenorm", "swiglu"})
-            for task in rows.values():
-                self.assertEqual(set(task), set(cf.ARMS))
-                for row in task.values():
-                    self.assertIsNone(row["winner"])
-                    self.assertIsNone(row["full_payback"])
-                    self.assertEqual(row["delivery_ms"], row["cost"])
-            self.assertGreater(rows["gemma"]["agent"]["pairs"], rows["gemma"]["early"]["pairs"])
+        for archive in ("synthesis", "verified"):
+            with self.subTest(archive=archive), tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile(
+                    f"portfolio/{archive}.zip") as z:
+                root = Path(tmp)
+                z.extractall(root)
+                with contextlib.redirect_stdout(io.StringIO()), patch(
+                        "kernelagent.agent.decision.ChatBackend.complete", side_effect=AssertionError):
+                    rows = cf.study(root)
+                self.assertEqual(set(rows), {"gemma", "prenorm", "swiglu"})
+                for task in rows.values():
+                    self.assertEqual(set(task), set(cf.ARMS))
+                    for row in task.values():
+                        self.assertIsNone(row["winner"])
+                        self.assertIsNone(row["full_payback"])
+                        self.assertEqual(row["delivery_ms"], row["cost"])
+                self.assertGreater(rows["gemma"]["agent"]["pairs"], rows["gemma"]["early"]["pairs"])
+
+    def test_scoped_launch_needs_a_linked_kernel(self):
+        from kernelagent.runtime import dispatch
+
+        def event(cat, name, ts, correlation=1):
+            return dict(cat=cat, name=name, ph="X", ts=ts, dur=4, pid=1, tid=2,
+                        args=dict(correlation=correlation, device=0, stream=7, grid=[1]*3, block=[32,1,1]))
+
+        scope = event("user_annotation", dispatch.LABEL, 1)
+        launch = event("cuda_driver", "cuLaunchKernel", 3)
+        target = event("kernel", "target", 10)
+        unrelated = event("kernel", "target", 12, 2)
+        def check(events, fx=False):
+            return dispatch.verdict(dispatch.extract(events, 0), [] if fx else ["target"], fx, exact=True)
+
+        self.assertEqual(dispatch.validate([dict(error="profiler_unavailable", ms=1)], [], True),
+                         "profiler_unavailable")
+        for events in ([], [scope], [scope, launch, event("gpu_memcpy","copy",8)]):
+            self.assertEqual(check(events), "empty_trace")
+        self.assertEqual(check([scope, launch, unrelated]), "execution_unconfirmed")
+        self.assertEqual(check([scope, launch, event("kernel","wrong",8)]), "dispatch_mismatch")
+        self.assertIsNone(check([scope, launch, target, unrelated]))
+        self.assertEqual(check([scope, launch, target], True), "backend_fallback")
+        self.assertIsNone(check([scope, event("cpu_op","## Call CompiledFxGraph hash ##",2),
+                                 launch, target, event("cuda_driver","cuLaunchKernel",4,2), unrelated], True))
+
+    def test_resealed_compiled_receipt_binds_schedule_binary_and_graph(self):
+        from zipfile import ZipFile
+        from kernelagent.runtime import inductor
+        from copy import deepcopy
+        import json
+
+        with ZipFile("portfolio/verified.zip") as z:
+            folder = "fixed/552d3a6ca02289d62b2a/local/"
+            check = json.loads(z.read(folder+"0/visible.json"))["result"]
+            code = z.read(folder+"candidate.py").decode()
+            plan = json.loads(z.read("fixed/plan.json"))["result"]
+        import ast
+        kernel = next(n.name for n in ast.parse(code).body if isinstance(n, ast.FunctionDef) and n.decorator_list)
+        case = dict(args=list(reversed(plan["inputs"]["visible"])))
+        inductor.validate_preparation(check, check["execution"]["identity"], kernel=kernel, case=case, scoped=True)
+        for change in ("grid", "launch_binary", "graphs", "trace", "device"):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                copy = deepcopy(check)
+                record = copy["execution"]
+                if change == "grid":
+                    record["trace"][-1]["work"][0]["grid"][0] += 1
+                elif change == "device":
+                    record["trace"][-1]["device"] = True
+                elif change == "trace":
+                    del record["trace"]
+                else:
+                    record[change] = 2 if change == "graphs" else "0"*64
+                inductor.validate_preparation(copy, record["identity"], kernel=kernel, case=case, scoped=True)
 
     def test_restart_across_visible_selection_and_independent_rebuild(self):
         from unittest.mock import patch
@@ -202,6 +258,12 @@ class PortfolioTests(unittest.TestCase):
             file.unlink()
             (file.parent/"recheck-wall.json").unlink()
             state["inputs"]=True
+            deployment=file.parent/"deployment.json"
+            frozen=deployment.stat().st_mtime_ns
+            with patch.object(cf.program,"independent_process",side_effect=InterruptedError), self.assertRaises(InterruptedError):
+                cf.deploy(path,state,key,data[key])
+            self.assertEqual(deployment.stat().st_mtime_ns, frozen)
+            self.assertFalse(file.exists())
             save=trials.save_result
             def interrupt(path, value):
                 save(path,value)

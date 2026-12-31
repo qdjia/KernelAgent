@@ -982,6 +982,24 @@ class SharedMeasurementTests(unittest.TestCase):
             regions.synthesis(dict(answer,evidence="E2"),regions.options(
                 regions.legal(cuts,history,True),cuts,history),history,cuts)
 
+    def test_memory_needs_a_matched_change_and_a_deployed_win(self):
+        from kernelagent.agent.experience import attribution
+
+        def arm(key, context=1):
+            return dict(trace=[dict(key=key, context=context, decision=[dict(policy="memory")])])
+
+        for hits, exposed, guided, verified, expected in (
+            ([], False, arm("y"), {"combined":"y"}, (0,0,0)),
+            ([1], False, arm("x"), {}, (0,0,0)),
+            ([1], True, arm("x"), {"combined":"x"}, (1,0,0)),
+            ([1], True, arm("y",2), {"memory":"y"}, (1,0,0)),
+            ([1], False, arm("y"), {}, (0,1,0)),
+            ([1], False, arm("y"), {"memory":"y"}, (0,1,1)),
+        ):
+            credit = attribution(hits, exposed, dict(local=arm("x"), memory=guided), 1, verified)
+            self.assertEqual(tuple(credit[k] for k in ("memory_exposed", "memory_affected_decision",
+                                                       "memory_increment_verified")), expected)
+
     def test_group_credit_and_complete_cost(self):
         from benchmarks.counterfactual import contributions, delivery
 
@@ -992,6 +1010,10 @@ class SharedMeasurementTests(unittest.TestCase):
         owners=dict(parent=set(),x={"agent","combined"})
         verified=dict(agent="x",combined="x")
         self.assertEqual(contributions(direct,owners,verified),{"model_only_proposed":1,"model_only_won":1})
+        only = contributions(direct, dict(parent=set(), x={"combined"}), verified)
+        self.assertEqual(only["combined_exclusive_win"], 1)
+        self.assertNotIn("memory_increment", only)
+        self.assertNotIn("memory_only_won", contributions(direct, dict(parent=set(), x={"memory"}), {}))
         owners["x"].add("grid")
         self.assertEqual(contributions(direct,owners,verified)["shared_won"],1)
         self.assertNotIn("shared_won",contributions(direct,owners,{}))
@@ -1004,7 +1026,7 @@ class SharedMeasurementTests(unittest.TestCase):
         from kernelagent.agent.regions import choose
         from kernelagent.runtime import trials
 
-        plan=dict(version=7,agent="adaptive",limit=3,model="fake",runtime=dict(device="gpu"),
+        plan=dict(version=9,agent="adaptive",limit=3,model="fake",runtime=dict(device="gpu"),
                   timing=dict(rounds=3),expected_calls=100,shared="public",
                   inputs=dict(selection="never-send-this",final="reserved-token"))
         fact=dict(id="r",tiles=[2,4],block=512)

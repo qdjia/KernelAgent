@@ -1,7 +1,6 @@
 """One frozen Visible observation, independent choices, one execution per distinct entry."""
 
 import argparse
-import ast
 from collections import Counter
 from pathlib import Path
 from statistics import median
@@ -13,13 +12,14 @@ from kernelagent.agent import discovery, experience, regions
 from kernelagent.agent.decision import call_metrics
 from kernelagent.agent.model_api import model_settings
 from kernelagent.agent.search import baseline_drift
-from kernelagent.analysis.graph import valid_time
+from kernelagent.benchmarking.costs import HORIZONS, delivery, net as economics, wall_sum
 from kernelagent.analysis.regions import parse
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.benchmarking.reliability import POLICY, calibrate, compare
 from kernelagent.evidence.portfolio import verify_manifest
 from kernelagent.optimization.regions import implementation, opportunities, splice
 from kernelagent.runtime import inductor, program
+from kernelagent.runtime.program import duration, identity
 from kernelagent.runtime.inputs import inputs_for, load_entry, profile_entry
 from kernelagent.runtime.trials import (
     cached,
@@ -33,7 +33,6 @@ from kernelagent.runtime.trials import (
 SCENES = discovery.SCENES
 ARMS = adaptive.POLICIES
 GAIN = "confirmed_improvement"
-HORIZONS = (10000, 100000, 1000000)
 # Two stages × two scenes, each with AA on both sides and alternating AB.
 PAIR_CAP = 4 * 3 * discovery.TIMING["rounds"] * (1 + POLICY["repeats"])
 
@@ -68,23 +67,12 @@ def seal(path, value, live):
         raise ValueError(f"changed frozen evidence: {path.name}")
 
 
-def duration(path, key, live, start, minimum=0):
-    # An interrupted wall interval is unknown. Never charge only its resumed tail.
-    ms = (
-        cached(path, key, lambda: None if start is None else (perf_counter() - start) * 1000)[0]
-        if live
-        else read_checkpoint(path, key)
-    )
-    if ms is not None and (not valid_time(ms) or ms < minimum):
-        raise ValueError("inconsistent stage duration")
-    return ms
-
-
 def prepare(root, task, protocol, assets, *, capture=open_ops.samples):
     spec, _, normalized, _ = parse(task["source"], normalize=True)
     live = bool(assets)
     path = root / "plan.json"
-    start = None if path.exists() else perf_counter()
+    began = perf_counter()
+    start = None if path.exists() else began
     source = task["source"]
     inputs = base = None
     if live:
@@ -127,7 +115,7 @@ def prepare(root, task, protocol, assets, *, capture=open_ops.samples):
             for arg, meta in zip(case["args"], plan["inputs"][case["name"]], strict=True):
                 if any(meta[k] != v for k, v in arg.items()):
                     raise ValueError("changed tensor specification")
-    elif protocol["version"] == 7:
+    elif protocol["version"] >= 7:
         if origin != task["origin"]:
             raise ValueError("changed upstream source")
     elif (
@@ -160,6 +148,24 @@ def prepare(root, task, protocol, assets, *, capture=open_ops.samples):
     initial = regions.default_action(regions.legal(cuts, [], True), [], cuts)
     frozen = dict(initial=initial, profile=fingerprint(profile), pilot=pilot, plan=key)
     setup = duration(root / "setup.json", fingerprint(frozen), live, start, pilot["gpu_ms"])
+    if plan["version"] >= 9 and not profile["activities"] and not initial:
+        # A blank baseline session has no performance facts. Bind one new
+        # observation to the failed one before authorizing any model request.
+        retry = root / "profile-recheck.json"
+        if live and not retry.exists() and start is not None:
+            raise RuntimeError("empty baseline trace; resume once in a fresh process")
+        restart = None if retry.exists() else began
+        key = fingerprint(frozen)
+        if live:
+            cached(retry, key, trace)
+        profile = read_checkpoint(retry, key)
+        _, cuts, text = opportunities(plan, profile)
+        initial = regions.default_action(regions.legal(cuts, [], True), [], cuts)
+        frozen.update(initial=initial, recheck=fingerprint(profile))
+        extra = duration(root / "profile-wall.json", fingerprint(frozen), live, restart)
+        setup = wall_sum((setup, extra))
+    if not initial:
+        raise ValueError("no executable region with attributed baseline work")
     return dict(
         plan=dict(plan, timing=dict(plan["timing"], block_size=pilot["block"]), frozen=frozen),
         cuts=cuts,
@@ -170,10 +176,6 @@ def prepare(root, task, protocol, assets, *, capture=open_ops.samples):
         inputs=inputs,
         setup=setup,
     )
-
-
-def identity(code):
-    return fingerprint(ast.dump(ast.parse(code)))[:20]
 
 
 def trial(root, state, action, scene):
@@ -240,7 +242,7 @@ def observe(root, state):
         regions=[c["fact"] for c in cuts.values()],
         menu=menu,
         timing=plan["timing"],
-        remaining=PAIR_CAP * (2 if plan["version"] == 7 else 1),
+        remaining=PAIR_CAP * (2 if plan["version"] >= 7 else 1),
         calls=plan["expected_calls"],
     )
     seal(root / "state.json", shared, bool(state["inputs"]))
@@ -383,11 +385,6 @@ def collect(root, name, assets):
             observe(root / name, state)
 
 
-def wall_sum(values):
-    values = list(values)
-    return None if None in values else sum(values)
-
-
 def select(keys, trials, observations):
     by_scope = {}
     for key in keys:
@@ -408,32 +405,7 @@ def select(keys, trials, observations):
 def deploy(path, state, key, trial):
     inputs, plan, spec = state["inputs"], state["plan"], state["spec"]
     winner = dict(id=key, entry={s: r["rows"]["entry"]["attempts"][0] for s, r in trial.items()})
-    folder = path / key
-    start = None if (folder / "deployment.json").exists() else perf_counter()
-    result, reason = program.final(path, spec, plan, winner, inputs, separate=True)
-    ms = duration(folder / "deploy-wall.json", fingerprint(result), inputs, start)
-    status = dict(reason=reason, verified=False, wall_ms=ms, recheck_ms=0)
-    if reason == "passed":
-        request = dict(identity=result["identity"], spec=spec, timing=plan["timing"], runtime=plan["runtime"])
-        file = folder / "recheck.json"
-        digest = fingerprint(result)
-        start = None if file.exists() else perf_counter()
-        if inputs:
-            cached(file, digest, lambda: program.independent_process(path, request, inputs, folder))
-        reply = read_checkpoint(file, digest)
-        status.update(
-            recheck_ms=duration(folder / "recheck-wall.json", fingerprint(reply), inputs, start),
-            verified=program.verified_rebuild(request, reply),
-            failure=reply.get("failure"),
-        )
-        if status["verified"]:
-            costs = program.entry_costs(winner, result, plan["expected_calls"])
-            status["margins"] = [
-                [r["stats"]["baseline_ms"] - r["stats"]["candidate_ms"], costs[s]["extra_ms"]]
-                for s, r in winner["entry"].items()
-            ]
-            status["speedup"] = min(c["baseline_total_ms"] / c["candidate_total_ms"] for c in costs.values())
-    return status
+    return program.validate_delivery(path, spec, plan, winner, inputs)
 
 
 def decisions(path, state, policies, trials):
@@ -443,7 +415,7 @@ def decisions(path, state, policies, trials):
         keys = p.get("keys") or [first] + ([p["key"]] if p["key"] else [])
         stages = [s for k in keys for s in trials[k].values()]
         count = sum(s["pairs"] for s in stages)
-        if count > (3 if state["plan"]["version"] == 7 else 2) * PAIR_CAP:
+        if count > (3 if state["plan"]["version"] >= 7 else 2) * PAIR_CAP:
             raise ValueError("comparison exceeded budget")
         key, reason = select(keys, trials, state["observations"])
         chosen[arm] = dict(selected=key, reason=reason, pairs=count, trial_ms=wall_sum(s["wall_ms"] for s in stages))
@@ -545,24 +517,6 @@ def head_to_head(direct, target, reference):
     return "win" if all(order) else "loss" if not any(order) else "inconclusive"
 
 
-def economics(deployment, ms):
-    from math import floor
-
-    margins = deployment.get("margins", []) if deployment.get("verified") else []
-    saved = [min((gain * n - fixed for gain, fixed in margins), default=0.0) for n in HORIZONS]
-    if ms is None:
-        return dict(payback=None, savings=saved, utility=None)
-    payback = max((floor((ms + fixed) / gain) + 1 for gain, fixed in margins), default=None)
-    return dict(payback=payback, savings=saved, utility=[v - ms for v in saved])
-
-
-def delivery(deployment, cost):
-    recheck = deployment.get("recheck_ms", 0)
-    full = wall_sum((cost, recheck))
-    values = economics(deployment, full)
-    return dict(rebuild_ms=recheck, delivery_ms=full, full_payback=values["payback"], full_net=values["utility"])
-
-
 def arm_cost(setup, choice, costs, deployment):
     model = None if costs["model_durations_unknown"] else costs["model_ms"]
     cost = wall_sum((setup, choice["trial_ms"], model, deployment.get("wall_ms", 0)))
@@ -634,10 +588,9 @@ def contributions(direct, authors, verified):
             continue
         if all(head_to_head(direct,key,ref)=="win" for ref in authors if ref!=key):
             credit[group+"_won"] += 1
-            if len(names)==1:
-                credit["exclusive_"+next(iter(names))] += 1
-                if names == {"combined"}:
-                    credit["memory_increment"] += 1
+            if len(names) == 1:
+                arm, = names
+                credit["combined_exclusive_win" if arm == "combined" else "exclusive_" + arm] += 1
     return credit
 
 
@@ -703,7 +656,7 @@ def report(all_tasks):
         print(
             a,
             b,
-            Counter(transfer(a, b, row) for row in rows.values()),
+            "paired outcome only", Counter(transfer(a, b, row) for row in rows.values()),
             "pairs saved",
             sum(row[a]["pairs"] - row[b]["pairs"] for row in rows.values()),
         )
@@ -750,6 +703,15 @@ def study(root, *, publish=None):
     files = set()
     token = replay_files.set(files)
     try:
+        if (root / "before").exists():
+            baseline = read_checkpoint(root / "before/protocol.json")
+            protocol = read_checkpoint(root / "protocol.json")
+            if (protocol["version"] != 9 or baseline["version"] != 8
+                    or dict(baseline, version=9, priming_launches=8) != protocol):
+                raise ValueError("incompatible observation controls")
+            print("Before trace priming change (independent model draws)")
+            replay(root / "before")
+            print("After trace priming change")
         result = replay(root)
     finally:
         replay_files.reset(token)
@@ -774,7 +736,7 @@ def study(root, *, publish=None):
 def replay(root):
     protocol = read_checkpoint(root / "protocol.json")
     records = adaptive.development()
-    if protocol["version"] == 7:
+    if protocol["version"] in (7, 8, 9):
         from benchmarks.synthesis import replay as replay_plans
         return replay_plans(root, protocol, records)
     config = protocol["planner"]

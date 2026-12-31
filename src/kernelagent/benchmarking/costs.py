@@ -131,3 +131,27 @@ def assessment(record, spec, digests, *, contract=9):
                 and "unknown" not in caches.values())
     return dict(observed=record, eager_ms=initial[0]+tail[0], compiled_ms=wrapper+initial[1]+tail[1],
                 estimate=model, scope="same_cache_estimate" if positive else "initialized_only")
+
+
+HORIZONS = (10000, 100000, 1000000)
+
+
+def wall_sum(values):
+    values = list(values)
+    return None if None in values else sum(values)
+
+
+def net(deployment, ms):
+    margins = deployment.get("margins", []) if deployment.get("verified") else []
+    saved = [min((gain * n - fixed for gain, fixed in margins), default=0.0) for n in HORIZONS]
+    if ms is None:
+        return dict(payback=None, savings=saved, utility=None)
+    payback = max((math.floor((ms + fixed) / gain) + 1 for gain, fixed in margins), default=None)
+    return dict(payback=payback, savings=saved, utility=[v - ms for v in saved])
+
+
+def delivery(deployment, cost):
+    recheck = deployment.get("recheck_ms", 0)
+    full = wall_sum((cost, recheck))
+    values = net(deployment, full)
+    return dict(rebuild_ms=recheck, delivery_ms=full, full_payback=values["payback"], full_net=values["utility"])

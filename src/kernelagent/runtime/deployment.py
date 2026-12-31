@@ -131,6 +131,11 @@ def validate_reply(action, request, result, plan):
             raise ValueError("invalid entry setup or first call cost")
         for check in result["checks"].values():
             verify_check({}, check, request["timing"])
+            if check["passed"] and (request.get("symbols") or request.get("fx")):
+                from kernelagent.runtime.dispatch import validate
+
+                if validate(check["dispatch"], request["symbols"], request["fx"]):
+                    raise ValueError("unconfirmed deployment execution")
         return
     if action == "probe":
         if result.keys() - {"environment", "device", "driver", "initial_cache", "caches", "check"}:

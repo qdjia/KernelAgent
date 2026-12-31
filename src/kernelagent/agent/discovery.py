@@ -12,7 +12,7 @@ from kernelagent.agent.regions import OFFLINE, attribution, choose
 from kernelagent.agent.search import baseline_drift
 from kernelagent.analysis import regions
 from kernelagent.analysis.graph import valid_time
-from kernelagent.benchmarking import reliability
+from kernelagent.benchmarking import costs, reliability
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
 from kernelagent.optimization.regions import implementation, opportunities, splice
 from kernelagent.runtime import inductor, program
@@ -26,7 +26,7 @@ SCENES = ("visible", "selection", "final")
 
 
 def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
-        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=7):
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=9):
     begin = perf_counter()
     import torch
 
@@ -96,8 +96,21 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
             result["total_ms"] = None if profile_reused else (perf_counter()-begin)*1000
             if version >= 5 and profile_reused:
                 result["first_correct_ms"] = None
+        if version >= 8:
+            result["economics"] = delivery_costs(result)
         cached(root/"region.json", fingerprint(result), lambda: result)
     return verify(root)
+
+
+def delivery_costs(result):
+    status = result.get("deployment", {})
+    rebuild = status.get("recheck_ms", 0)
+    total = result["total_ms"]
+    search_ms = None if total is None or rebuild is None else total - rebuild
+    if search_ms is not None and search_ms < 0:
+        raise ValueError("rebuild exceeds delivery time")
+    return dict(search_ms=search_ms, horizons=list(costs.HORIZONS), **costs.net(status, search_ms),
+                **costs.delivery(status, search_ms))
 
 
 def boundary(root, cut, inputs, context):
@@ -334,7 +347,13 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         winner = max(winners, key=lambda t:min(r["score"] for r in t["entry"].values()))
         # Only copy a deployment into the public root after independent validation.
         with execution_lock(GPU) if live else nullcontext():
-            deployment, reason = program.final(root, spec, plan, winner, inputs)
+            if plan["version"] >= 8:
+                deployment = program.validate_delivery(root, spec, plan, winner, inputs)
+                reason = deployment["reason"]
+                if reason == "passed" and not deployment["verified"]:
+                    reason = "rebuild_failed"
+            else:
+                deployment, reason = program.final(root, spec, plan, winner, inputs)
         if reason == "passed":
             program.patch(root, plan["source"], patches[winner["id"]], replay)
             result["selected"] = winner["id"]
@@ -358,7 +377,7 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3, 4, 5, 6, 7)
+    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9)
             or (plan["version"] >= 4 and type(plan.get("memory")) is not bool)
             or (plan["version"] < 4 and "memory" in plan)
             or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
@@ -393,6 +412,16 @@ def verify(root):
                        for stage in ("local", "entry") for v in t.get(stage, {}).values())
     if plan["version"] >= 7:
         minimum += result["pilot"]["gpu_ms"]
+    if plan["version"] >= 8:
+        result["economics"] = delivery_costs(result)
+        if "deployment" in result:
+            status = result["deployment"]
+            wall = costs.wall_sum([status["wall_ms"], status["recheck_ms"]])
+            if wall is None:
+                if saved["total_ms"] is not None:
+                    raise ValueError("unrecorded deployment duration")
+            else:
+                minimum += wall
     if saved["elapsed_ms"] is not None and (not valid_time(saved["elapsed_ms"]) or saved["elapsed_ms"] < minimum):
         raise ValueError("invalid search time")
     if len(list(root.glob("decision-*.json"))) != len(result["calls"]) or len(list(root.rglob("pairs/*.json"))) != result["used_pairs"]:
@@ -423,7 +452,8 @@ def rebuild(root, captured=None):
         raise ValueError("different deployment inputs")
     spec = regions.parse(plan["source"], plan["entry"], normalize=True)[0]
     timing = dict(plan["timing"], block_size=result["pilot"]["block"]) if "pilot" in result else plan["timing"]
-    request = dict(identity=result["deployment"]["identity"], spec=spec, timing=timing, runtime=plan["runtime"])
+    identity = result["deployment"]["identity"]
+    request = program.request_for(root, spec, dict(plan, timing=timing), identity)
     confirmation = program.independent_process(root, request, inputs)
     if "failure" not in confirmation and not all(c["passed"] for c in confirmation["checks"].values()):
         return dict(failure="validation", checks=confirmation["checks"])

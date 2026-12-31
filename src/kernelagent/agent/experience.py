@@ -33,7 +33,7 @@ def signature(plan, cut):
                      escapes=len(cut["row"]["escapes"]), tolerance=[plan["timing"][k] for k in ("rtol","atol")])
     pattern = [[op,[v if isinstance(v,str) else "#" for v in args],dtype] for op,args,dtype in steps]
     # Reuse v4 signatures. Only schedules legal for the current region can transfer.
-    contract = 4 if plan["version"] in (5,6,7) else plan["version"]
+    contract = 4 if plan["version"] in (5,6,7,8,9) else plan["version"]
     platform = fingerprint([plan["runtime"], plan["environment"], p["config"], plan["timing"], contract])
     return dict(platform=platform, family=fingerprint([semantics,pattern]), semantics=fingerprint([semantics,steps]),
                 layout=layout, kernels=fact["kernels"], elements=fact["elements"],
@@ -162,3 +162,20 @@ def lookup(path, plan, cuts):
     except (sqlite3.Error, ValueError, KeyError, TypeError) as error:
         return dict(status=type(error).__name__, matches={}, ms=(perf_counter()-start)*1000)
     return dict(status="ok", matches=matches, ms=(perf_counter()-start)*1000)
+
+
+def attribution(matches, exposed, policies, exclusive, verified):
+    """Only a deterministic, matched default change can isolate advice from sampling."""
+    affected = set()
+    if matches:
+        for plain, guided in zip(policies["local"]["trace"], policies["memory"]["trace"]):
+            if plain["context"] != guided["context"]:
+                break
+            if plain["key"] != guided["key"]:
+                if guided["decision"] and guided["decision"][0]["policy"] == "memory":
+                    affected.add(guided["key"])
+                break
+    return dict(memory_retrieved=int(bool(matches)), memory_exposed=int(bool(matches and exposed)),
+                memory_affected_decision=int(bool(affected)),
+                memory_increment_verified=int(bool(exclusive and verified.get("memory") in affected
+                                                   and not verified.get("local"))))

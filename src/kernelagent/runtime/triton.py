@@ -57,7 +57,7 @@ class Direct:
 
         def observe(*args, **kwargs):
             if self.anchor is None:
-                matches = args[-1] == self.block
+                matches = args[-1] == self.block and kwargs["grid"] == (-(-args[-2] // self.block),)
             else:
                 rows, width = args[self.anchor].shape
                 size = -(-rows // tile)

@@ -22,125 +22,76 @@ flowchart LR
 
 模型只接收 Visible 区域、已测记录、可选历史提示与剩余预算，在 adaptive 模式组合合法变换或停止。程序校验引用，将同区域修订关联到实际父候选的最后测量阶段。解释里的硬件原因是待验证假设。Selection 和 Final 不进入搜索反馈。每轮的 `default / effective / proposed / executed / deployed` 依次记录本地默认、应用策略后的默认、模型提案、执行动作和部署状态。只有执行了不同于有效默认的模型提案才计为改变决策。
 
-### 从真实观测生成行归约 Kernel
+### 在本机运行与核验
 
 ```powershell
-# 复算已封存的六组对照。在仓库根目录执行，无需模型、GPU 或权重。
-uv run --locked --isolated python -m benchmarks.counterfactual portfolio/synthesis.zip
+# 在仓库根目录，无需 GPU、模型权重或 API。保留 portfolio 下的历史依赖包。
+uv run --locked --isolated python -m benchmarks.counterfactual portfolio/verified.zip
 
-# 用已装好 CUDA 和 Triton 的环境运行新任务。重复同一命令可续跑。
+# 已配置 CUDA 和编译依赖的环境。换成自己的可信单文件即可，重复同一命令可续跑。
 $src = 'examples/source/gated_projection.py'
-uv run --no-sync kernelagent optimize discover $src --run results/local7 --max-candidates 3
-uv run --no-sync kernelagent optimize verify results/local7
+uv run --no-sync kernelagent optimize discover $src --run results/local9 --max-candidates 3
+uv run --no-sync kernelagent optimize verify results/local9
 
-# 可选，发送 Visible 表达式和测量，授权最多两次模型请求
-uv run --no-sync --env-file .env kernelagent optimize discover $src --run results/agent7 --agent adaptive --max-candidates 3
+# 可选，授权最多两次模型请求，只发送 Visible 信息和合法操作
+uv run --no-sync --env-file .env kernelagent optimize discover $src --run results/agent9 --agent adaptive --max-candidates 3
+uv run --no-sync kernelagent optimize verify results/agent9
 ```
 
-新任务使用 v7。只用 Visible 原实现做两轮 A/A 校准，从 32、64、128 次调用中选首个预计达到 2 ms 的块，否则取 128。局部与整段入口各做两侧 A/A 和交替 A/B。默认每侧预热 128 次，每轮 21 块，3 轮配对差都要超过噪声和基线 2%。不稳定可复测一次，复测无法单独推翻首次失败。默认三候选预留上限 254 对，含校准、复测和组合余量。只有通过 Selection、独立进程 Final 和部署成本检查的任务才在根目录提供 `experiment.py` 与 `experiment.diff`。
+在运行目录查看 `region.json` 的 `decisions`、`trials`、`reason` 和 `economics`。只有 `recommended=true` 时才在根目录发布 `experiment.py` 和 `experiment.diff`。复制前者可导出实现，保留相同的 PyTorch、Triton、设备和输入契约。对可重新生成输入的可信推荐运行 `uv run --no-sync kernelagent optimize rebuild results/agent9`。候选子目录仅供审查。
 
-[三任务实测包](portfolio/synthesis.zip)使用 Windows RTX 4060 Laptop、PyTorch 2.11.0+cu128、Transformers 4.57.6。GemmaRMSNorm 用生成的 FP32 输入，SmolLM2-135M-Instruct 第 17 层 Prefill 的输入归一化与 SiLU 门控用真实捕获。采集时逐项与上游输出精确比对。上游路径、Apache-2.0 片段、模型 revision 和公开输入见 `protocol.json`。这些时间只覆盖适配入口。
+**验证执行**　用 Kineto 将标记范围内同线程的 CUDA 启动按 correlation ID 连到设备活动。Triton 核对调用次数、源码与编译身份、符号、grid、线程块和 warp 配置。Inductor 检查编译图数和 FX 调用范围，允许一次图执行包含多个 Kernel。空记录或关联缺失只复核一次。长进程中曾观察到追踪开头的几次启动没有设备记录，因此在标记外先发出 8 次小操作。它们不参与执行确认或 CUDA Events 计时。归档保留关联凭据，不能从中重建整条原始时间线。
 
-**真实改写**　Gemma 首轮原生实现的局部点估计为 1.858×，整段未确认。Qwen4-35B-A3B 在 `gemma/agent/decision-2.json` 引用 E1，提出先按 4 行分块、再设 2 个 warp，假设能复用特征权重。程序校验区域、依赖、精度、布局与资源上限后生成 Triton。以下为 `gemma/552d3a6ca02289d62b2a/experiment.diff` 节选。
+**判断收益**　从 Visible 原实现两轮 A/A 选择块大小，目标 2 ms，范围 32、64、128 次调用。局部和整段各做两侧 A/A 和交替 A/B。默认预热 128 次，每轮 21 块，3 轮配对差都要超过噪声与基线的 2%。首次失败无法靠一次复测翻盘。Selection 仅在本地筛选，Final 和独立重建各在新进程执行。复用已封存步骤时，缺失的整段计时保持未知。部署回本按各场景更保守的净收益估算，计入准备、搜索及重建，独立研究对照单列。
+
+### 实测案例 · 四行分块的 RMSNorm 为什么没有发布
+
+[实验包](portfolio/verified.zip)的根目录为最终对照，`before/` 保留短预热下的原始失败。两组独立请求 Qwen4-35B-A3B。Windows，RTX 4060 Laptop，PyTorch 2.11.0+cu128，triton-windows 3.6.0.post26。Gemma 使用 Transformers 4.57.6 的计算片段与合成 FP32 张量。另两个任务使用 SmolLM2-135M-Instruct 实际 Prefill 捕获的归一化和门控输入。权重版本、层号与上游来源见 `protocol.json`。这里测量单个适配入口。
+
+```python
+def offset_norm(x, weight):
+    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+    return y * (1.0 + weight)
+```
+
+Agent 和 Combined 都读到第一轮事实 E1，认为宽度 1537 的行归约可让一个 CTA 处理 4 行，用 8 个 warp 分摊工作。两组共同提出 [同一实现](portfolio/verified.zip) `gemma/6cac6af48a953685c26e/experiment.py`，去重后只测一次。以下摘自入口差异和生成的 Kernel。
 
 ```diff
 -    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
 -    return y * (1.0 + weight)
 +    return _ka_cut_266848ce74ebf088(weight, x)
-...
-+    row = tl.program_id(0) * 4 + tl.arange(0, 4)[:, None]
-+    col = tl.arange(0, BLOCK)[None, :]
-+    mask = (row < rows) & (col < width)
-+    idx = row * width + col
-+    v0 = tl.load(p0 + col, col < width, other=0.).to(tl.float32)
 ```
 
-385×1537 使用 97 个程序块，每块共享一个特征向量，按行独立做 FP32 归约，掩码处理尾行和填充列。首轮采集中 16 个编译实现均未观察到 kernel。事后统一在新进程对这 16 个零配对记录各补一次分派确认，保留原失败及成本，模型不再决策。仅 2 个获得确认。上例 Visible 整段 238.48 → 78.22 µs，配对加速比 3.069×，最大绝对误差 1.91e−6。与父候选的正反直比分别不稳定和无法判定，Grid 缺少有效分派，Selection 也未确认分派。**保留原实现**。另一例 `prenorm/agent/decision-3.json` 根据 E2 的未确认分派把单行改成 4 行、8 warp，仍未确认。
-
-| 三题合计，最多三候选 | 搜索配对 | 请求 / tokens | 模型等待 s | 搜索及实际交付各 s | 独立部署 |
-|---|---:|---:|---:|---:|---:|
-| 首轮即停 | 54 | 0 / 0 | 0 | 34.58 | 0/3 |
-| Grid | 54 | 0 / 0 | 0 | 38.02 | 0/3 |
-| Local / Memory 各 | 81 | 0 / 0 | 0 | 54.69 | 0/3 |
-| Agent | 72 | 6 / 10,347 | 15.60 | 61.68 | 0/3 |
-| Agent + Memory | 72 | 6 / 10,184 | 13.23 | 58.90 | 0/3 |
-
-各组独立承担公共准备和自身试验成本。按轮封存提案后按入口 AST 去重。3 个公共首轮之外，6 个实现仅模型组提出，9 个仅非模型组提出。15 条开发经验未命中。物理搜索 99 对，另有校准 6 对、两进程反向直比 81 对（配对墙钟 13.38 s）。直比只做归因。无入选者，因此没有重建开销，也没有可报告的回本点。按 1 万、10 万、100 万次计，净节省均为各组成本的负值。缺失记录的耗时按未知处理。
-
-实测进程使用 CPU 亲和掩码 50331648、OMP 和 MKL 各一线程，掩码依赖本机拓扑。重新采集需锁定权重和编译环境，在新目录执行 `uv run --no-sync --env-file .env python -m benchmarks.counterfactual results/s7 --synthesis --live --assets results/model-assets --publish results/s7.zip`。会发起最多 12 次真实请求。重建已发布结论请用上方离线命令，重新采集的模型决策和测量可能不同。
-
-### 在同一个首轮结果上比较决策（历史 v6）
-
-```powershell
-# 本地搜索，无模型请求。换成自己的可信 PyTorch 单文件即可。
-uv run --no-sync kernelagent optimize discover examples/source/gated_projection.py --run results/gates
-# 在仓库根目录复算，保留同目录下的 adaptive.zip 和 transfer.zip
-uv run --locked --isolated python -m benchmarks.counterfactual portfolio/counterfactual.zip
+```python
+row = tl.program_id(0) * 4 + tl.arange(0, 4)[:, None]
+col = tl.arange(0, BLOCK)[None, :]
+mask = (row < rows) & (col < width)
 ```
 
-**结论**　在这 8 个入口上，Agent 没有击败 Grid 或 Local。六种策略都在同一 2/8 任务上通过独立重建，胜者都是公共首轮的原生实现。Agent 少测了 72 对，计入模型等待后比 Local 少用 18.25 秒。始终停止的策略花费更低，也没有错过本批已验证收益。
+原入口的均方、倒平方根和缩放都进入融合实现。记录中设备 0、流 7，符号 `_ka_442a99502d629379_w8_tile4_r1`，线程块 256，Visible 和 Selection 的 grid 分别为 97、48。两组数值最大绝对误差均为 1.91×10⁻⁶。下表为无追踪 CUDA Events，配对比与两个边际中位数之比可能不同。
 
-[共享状态实验](portfolio/counterfactual.zip)用一份原始源码、输入指纹、Visible 图、首轮观测和剩余预算生成每题的 `state.json`。所有策略完成提案并封存 `decisions.json` 后，程序按完整入口 AST 去重执行。各组最多使用首轮和一次后续动作，停止保留首轮资格。仅经验组可额外读取冻结的 15 条开发记录。Selection 在本地筛选，`choices.json` 先锁定各组胜者，随后每个不同胜者做一次新进程 Final 和一次独立重建。失败不改选。候选与父实现、其他候选的直接对照只用于事后归因。
+| FP32 输入 | 原入口 µs | 候选 µs | 配对点估计 | 局部判定 |
+|---|---:|---:|---:|---|
+| Visible 385 × 1537 | 75.58 | 28.52 | 2.756× | 通过 |
+| Selection 191 × 1537 | 74.12 | 31.59 | 2.690× | 未确认 |
 
-| 策略 | 后续候选 / 停止 | 与 Local 不同 | 逻辑配对 | 请求 / tokens | 逻辑搜索秒 | 净节省秒，分别调用 1万 / 10万 / 100万次 |
-|---|---:|---:|---:|---:|---:|---:|
-| Local | 8 / 0 | 0/8 | 288 | 0 / 0 | 130.63 | −128.57 / −109.94 / +76.41 |
-| Memory | 8 / 0 | 0/8 | 288 | 0 / 0 | 130.63 | −128.57 / −109.94 / +76.41 |
-| Grid | 8 / 0 | 8/8 | 351 | 0 / 0 | 127.85 | −125.79 / −107.16 / +79.19 |
-| 始终停止 | 0 / 8 | 8/8 | 144 | 0 / 0 | 73.89 | −71.83 / −53.20 / +133.15 |
-| Agent | 4 / 4 | 5/8 | 216 | 8 / 14,995 | 112.38 | −110.32 / −91.68 / +94.66 |
-| Memory + Agent | 3 / 5 | 6/8 | 198 | 8 / 15,142 | 102.56 | −100.50 / −81.87 / +104.47 |
+Selection 局部复测差为 36.05、43.04、45.93 µs，均低于 79.41 µs 的 A/A 门槛。与原生父候选直接对比，两次换序折算的点估计约为 1.33×、2.00×，判定均不确定；与 Local 的两行四 warp 候选也未分胜负。该任务 Agent 路径花费 50.04 秒，未进入部署，计入的节省为零，没有可报告的回本点。
 
-每组均按 8 题计。Qwen4-35B-A3B 的 16/16 次正式决策合法，7 个非停止提案均与其他组共享。部署比几何均值均为 1.208×，未部署按 1×。每题取 Visible、Selection 较小的稳态节省，计入部署初始化，减去该组独立承担的准备、测量、模型等待和首次部署验证墙钟，再跨题求和。未计 API 费用、进程外启动、事后直比和额外重建。正负迁移按是否新增或失去可部署结果判定，两组记忆对照各 0 正、0 负、8 个部署结果相同。视觉任务多一次停止，单次采样无法分离随机性与提示影响。
+独立的 `fixed/` 复验历史四行两 warp 版本。Final 数值和重建均通过，但 Visible 局部不稳定、Selection 入口未确认，保留原实现。该对照不计入本轮模型生成成绩。
 
-**复核两次决策**　`layer/agent/decision-2.json` 引用 E1 后选择停止。SmolLM2 第 8 层 FP32 Prefill 残差分支首轮将手写归一化替换为原生 RMSNorm。完整入口 Visible 433.57→319.55 µs，Selection 428.95→316.98 µs，Final 独立重建最大绝对误差 7.63e−6。10 万次部署比 1.353×，含 Agent 搜索成本约 25.5 万次回本，加入独立重建后为 294,879 次。八题 Agent 搜索合计 112.38 秒，独立重建 8.79 秒，交付合计 121.17 秒。这个收益来自公共首轮。另一个成功入口是合成 rms，部署比 3.351×。
+| 真实输入任务或合成对照 | 首次执行确认 / 编译实现 | 进入 Selection | 最终部署 |
+|---|---:|---:|---:|
+| Gemma 合成 | 5/5 | 1 | 0 |
+| SmolLM2 PreNorm | 5/5 | 2 | 0 |
+| SmolLM2 SwiGLU | 4/4 | 0 | 0 |
 
-`energy/agent/decision-2.json` 在初次执行缺少可确认的 GPU 活动时选择 `tile2`，与 Grid 一致。新路线让一块二维 tile 的两个独立行分别归约，掩码保护奇数尾行，仅开放给输入为整矩阵、输出逐元素的行归约。完整入口 Visible 103.83→72.53 µs，配对差没有越过 35.71 µs 的 A/A 门槛。两进程反向直比中，相对 Inductor 一次领先、一次未确认。保留原实现。相同动作没有独占贡献，缺失分派证据的父候选不参与直比，未观察的占用率和带宽不作归因。
+修复前组为 4/15，另有 11 个候选未关联到 Kernel。两组候选集合不同，不能将差值全部归因于预热。最终组 12 次模型请求共 24,937 tokens，9 次合法，3 次回退。四种模型独有实现均无独立部署收益。15 条开发经验在三题均未命中。
 
-**测量边界**　原协议预热 128 次，每侧 21 个样本，每样本 16 调用。共享实验按原版 Visible 的两轮自比较，从 32、64、128 中选择首个预计达到 2 ms 的块长，封顶 128。所有路径沿用该块长。CUDA Events 覆盖整块，结束事件同步后除以次数，含调用内分配与主机提交间隙。首次编译、Profiler 设备活动和主机时钟独立记录。每次判定含双方各 3 对 A/A 和 3 对交替 A/B。保留漂移否决和原门槛，每轮差还须超过两倍最大 A/A 差及基线的 2%。仅不稳定时再测一次，重测转稳也只记证据不足。历史 v6 每组最多 144 对，v7 研究对照每组最多 216 对，均将校准和事后直比另计。
+**独立诊断**　在本机先开启一次追踪，再对单元素 CUDA 张量执行 260 万次原地加法。对 6 类实现、8 组形状与后端组合，逐组按 1、8、1、8 次标记外预热交替采集。一次预热时确认 0/16，八次时确认 16/16。缺口出现在会话开头，CPU 启动仍可见，导出记录中缺少对应设备活动。这项压力测试未计入正式搜索，归档也不含其原始追踪。不同驱动或更长会话仍可能缺失活动。
 
-`audit/` 复用旧版 energy、wider、rms 的输入与代码，3 个独立进程轮换协议顺序。7 组对照的三次裁决完全一致数从 1/7 到 3/7，不稳定从 11/21 到 5/21，同实现误胜均 0/9。配对墙钟从 12.08 秒升至 25.77 秒，另付 1.22 秒校准。energy 的 4→2 warps 仍未确认。正式共享实验 50 个有计时的阶段中 5 个首次不稳、复测转稳，全部保留不确定。另有 6 个局部阶段未确认 GPU 活动，不计作计时失败或加速。结论限于单台 4060 Laptop 和所测入口。
+**复算范围**　`fixed/` 对照[历史实现](portfolio/synthesis.zip)逐字节核对源码。三个任务按轮冻结各策略选择，再测去重后的实现。每组独立记逻辑成本，双向直接对照只用于事后比较。模型共有候选只计一次。没有检索命中时，模型间的差异无法证明经验增量。研究采集使用 `uv run --no-sync --env-file .env python -m benchmarks.counterfactual results/new9 --synthesis --live --assets results/model-assets --publish results/new9.zip`，需要本地模型资产与编译环境，会产生真实请求。每个任务单独启动进程，基线追踪为空时同目录续跑仅允许补采一次。
 
-**重新采集**　前六题是已知回归，新增两题为 [Transformers 4.57.6](https://github.com/huggingface/transformers/blob/v4.57.6/src/transformers/models/llama/modeling_llama.py) 的 SmolLM2 第 13 层真实 Prefill 分支（Apache-2.0）和 [TorchVision 0.26.0](https://github.com/pytorch/vision/blob/v0.26.0/torchvision/models/resnet.py) 的 ResNet-18 layer3.0 真实残差加法与 ReLU（BSD-3-Clause）。权重版本、输入哈希和公开输入在各题 `plan.json`。仅重采集需要下文列出的模型资产、TorchVision 和编译环境。对照诊断核对历史运行设备和版本。以下命令授权最多 16 次真实请求，使用专用新目录，中断后原命令续跑，发布文件须不存在。原实验进程亲和掩码 50331648，仅适用于对应 CPU 拓扑。
-
-```powershell
-uv run --no-sync --env-file .env python -m benchmarks.counterfactual results/cf-run --assets results/model-assets --live --publish results/cf.zip
-```
-
-### 独立端到端搜索对照（历史 v5）
-
-以下每组独立执行首轮，受测量波动影响。其部署差异不能直接归因于策略选择。正式回放要求完整清单和实际获胜修订对应的三份父子直比。新采集的工作目录属于开发实验。
-
-**复算六组对照**。从仓库根目录运行，保留仓库中的 `portfolio/transfer.zip`，用于重新验证开发快照。无需安装 PyTorch、GPU 或 API。真实实验另需下文 CUDA 环境、模型资产和显式授权。
-
-```powershell
-$r = "results/adaptive-$([guid]::NewGuid().ToString('N'))"
-Expand-Archive portfolio/adaptive.zip $r
-uv run --locked --isolated python -m benchmarks.adaptive $r
-uv run --locked --isolated kernelagent optimize verify "$r/energy/combined"
-Get-Content "$r/energy/combined/decision-2.json", "$r/energy/combined/experiment.diff"
-```
-
-在 RTX 4060 Laptop、Python 3.12.16、PyTorch 2.11.0+cu128、triton-windows 3.6.0.post26 上轮换执行六组，使用 Qwen4-35B-A3B。每任务最多 2 个候选、90 对测量。复用缩放 Softmax 和 SmolLM2 第 8 层真实 Prefill 分支，增加四个合成入口。另对 Softmax 反序重复一次，单独展示，不增加任务分母。
-
-| 策略 | 局部检查通过 | 独立部署 | 配对 | API 请求 | 优化时间 | 部署几何均值 |
-|---|---:|---:|---:|---:|---:|---:|
-| Local | 10/10 | 0/6 | 135 | 0 | 44.89 s | 1.000× |
-| Local + Memory | 9/9 | 2/6 | 180 | 0 | 53.41 s | 1.239× |
-| Local + Agent | 8/8 | 1/6 | 162 | 2 | 65.47 s | 1.206× |
-| Local + Memory + Agent | 8/9 | 3/6 | 171 | 3 | 70.37 s | 1.354× |
-| Local + Early Stop | 8/8 | 4/6 | 216 | 0 | 70.81 s | 1.355× |
-| Budget-Matched Grid | 7/7 | 3/6 | 180 | 0 | 58.21 s | 1.390× |
-
-[六组原始证据](portfolio/adaptive.zip)中，未部署按 1× 计算。部署比取 Visible 与 Selection 较保守的一组，假设新进程调用 10 万次，计入初始化。优化墙钟包含图分析、模型等待、编译、测量和首次部署验证，不含外部采集、进程启动或额外重建。单列的 `net_ms` 再扣除一次完整优化成本。配对统计、动作和裁决可从记录重建。墙钟、Token、编译与首调耗时来自直接观测，只能核验一致性。共享磁盘缓存，不能从该组数据推断纯冷启动成本。
-
-**一次真实修订**。在 `energy` 的 `(t - t.mean(-1, True)).pow(2) * t` 上，4 warps 的完整入口配对差 34.986 µs，低于 A/A 阈值 40.148 µs。模型引用 E1，选择 2 warps，替代原定 Inductor。新配对差 34.462 µs，阈值 3.316 µs，独立 Final 最大绝对误差 1.53e-5，部署比 1.397×。本例没有命中历史经验。单独将两份候选代码直接配对，三次独立进程均判测量不稳定，无法证明 2 warps 优于 4 warps。含搜索成本约 48.6 万次调用回本。六个任务不足以证明 Agent 或记忆普遍优于提前停止或枚举。
-
-真实复跑命令会访问已配置的模型服务，最多 14 次请求。请使用新目录，准备好 [SmolLM2 资产](#从整段入口发现可尝试的区域)。中断后原命令复用已封存阶段。附加的父子候选直比只适用于已有完整入口代码的实际获胜修订，单独保存在公开包中。
-
-```powershell
-uv run --no-sync --env-file .env python -m benchmarks.adaptive results/new-adaptive --assets results/model-assets --live
-```
+历史对照可按同一入口复算 [八任务共享首轮](portfolio/counterfactual.zip) 和 [三任务生成](portfolio/synthesis.zip)。其他原始数据见 [迁移](portfolio/transfer.zip)、[独立搜索](portfolio/adaptive.zip) 和 [开放算子](portfolio/open-ops.zip)。
 
 ## 一个真实入口
 

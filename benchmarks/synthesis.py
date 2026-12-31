@@ -17,6 +17,7 @@ from kernelagent.capture.attention_capture import (
     load_smol,
 )
 from kernelagent.optimization.regions import splice
+from kernelagent.runtime.dispatch import PRIME
 from kernelagent.runtime.inputs import inputs_for, load_entry
 from kernelagent.runtime.trials import read_checkpoint
 
@@ -24,13 +25,13 @@ SLOTS = 3
 MODEL_ARMS = {"agent", "combined"}
 
 
-def design(model, records):
+def design(model, records, version=9):
     return dict(
-        version=7,
+        version=version,
         tasks=tasks(),
         policies=cf.ARMS,
         planner=model,
-        prompt=fingerprint(regions.SYNTHESIS),
+        prompt=fingerprint(regions.COMPOSE if version >= 8 else regions.SYNTHESIS),
         snapshot=fingerprint(records),
         timing=discovery.TIMING,
         protocol=cf.POLICY,
@@ -39,6 +40,7 @@ def design(model, records):
         pairs=SLOTS * cf.PAIR_CAP,
         horizons=list(cf.HORIZONS),
         direct_runs=2,
+        **({"priming_launches": PRIME} if version >= 9 else {}),
     )
 
 
@@ -50,6 +52,7 @@ def round_robin(path, state, protocol, records):
     trials = {first: dict(visible=parent)}
     cuts = state["cuts"]
     matches = experience.retrieve(read_checkpoint(path / "plan.json"), cuts, records)
+    exposed = False
     arms = {a: dict(keys=[first], calls=[], trace=[], active=a != "early") for a in cf.ARMS}
     for turn in range(2, SLOTS + 1):
         actions = {}
@@ -64,7 +67,7 @@ def round_robin(path, state, protocol, records):
             policy = dict(
                 agent=mode,
                 shared=fingerprint(public),
-                version=7,
+                version=protocol["version"],
                 limit=SLOTS,
                 expected_calls=public["calls"],
                 timing=public["timing"],
@@ -88,6 +91,8 @@ def round_robin(path, state, protocol, records):
                 trace=trace,
             )
             audit = next((c for c in p["calls"] if c["turn"] == turn), None)
+            if arm == "combined" and audit and memory.get("exposed"):
+                exposed = True
             if audit and audit["source"] != "real_api":
                 raise ValueError("simulated model not allowed")
             key = None
@@ -130,11 +135,14 @@ def round_robin(path, state, protocol, records):
         setup=state["setup"],
         pilot=state["plan"]["frozen"]["pilot"],
         matches=matches,
+        exposed=exposed,
     )
 
 
 def confirmation(path, state, data):
     """One isolated dispatch check per unobserved implementation. Never feed it to the planner."""
+    if state["plan"]["version"] >= 8:
+        return data  # v8 bounds observation retries inside each scoped check
     trials = data["trials"]
     missing = []
     for key, trial in trials.items():
@@ -173,7 +181,58 @@ def confirmation(path, state, data):
     return dict(data, trials=updated, choices=choices, deployments=deployed)
 
 
-def worker(root, assets, index):
+def fixed(root, protocol, assets=None, index=0):
+    """Diagnostic only. These three immutable v7 entries never participate in the new search."""
+    import json
+    from zipfile import ZipFile
+
+    path = root / "fixed"
+    state = cf.prepare(path, protocol["tasks"]["gemma"], protocol, assets, capture=samples)
+    plan = state["plan"]
+    with ZipFile(Path(__file__).resolve().parents[1]/"portfolio/synthesis.zip") as archive:
+        previous = json.loads(archive.read("gemma/plan.json"))["result"]
+        for field in ("inputs", "runtime", "environment", "source", "origin"):
+            if previous[field] != plan[field]:
+                raise ValueError("fixed control changed: " + field)
+        decisions = json.loads(archive.read("gemma/round-2.json"))["result"]
+        target = decisions["agent"]["key"]
+        actions = [plan["frozen"]["initial"], decisions["agent"]["executed"], decisions["local"]["executed"]]
+        trials = {}
+        for action in actions:
+            text = splice(state["text"], [(state["cuts"][action["id"]],action)])
+            key = cf.identity(text)
+            if text.encode() != archive.read(f"gemma/{key}/experiment.py"):
+                raise ValueError("historical implementation changed")
+            scenes = cf.SCENES[:2] if key == target else ("visible",)
+            trials[key] = {s:cf.trial(path,state,action,s) for s in scenes}
+    if not assets:
+        for scene, trial in trials[target].items():
+            for scope, row in trial["rows"].items():
+                print("fixed", target, scene, scope, row["outcome"], [
+                    {key: attempt["stats"][key] for key in
+                     ("baseline_ms", "candidate_ms", "speedup", "threshold_ms")}
+                    for attempt in row["attempts"] if "stats" in attempt])
+    measured = trials[target]
+    if all("entry" in stage["rows"] and stage["rows"]["entry"]["pairs"] for stage in measured.values()):
+        winner = dict(id=target, entry={s:t["rows"]["entry"]["attempts"][0] for s,t in measured.items()})
+        status = cf.program.validate_delivery(path,state["spec"],plan,winner,state["inputs"],inspect_only=True)
+        eligible,reason = cf.select([target],trials,state["observations"])
+        print("fixed diagnostic",status,reason,"qualified",
+              bool(eligible and status["verified"] and status["reason"]=="passed"),flush=True)
+    if assets and not index:
+        return
+    direct = []
+    for i in ([index] if assets else [1, 2]):
+        comparisons=cf.contrasts(path,state,trials,i)
+        cf.seal(path/f"direct-{i}.json",fingerprint(comparisons),bool(assets))
+        direct.append(comparisons)
+    if not assets:
+        comparisons = [r for batch in direct for r in batch.values() if r]
+        print("fixed direct", {k: cf.head_to_head(direct, target, k) for k in trials if k != target},
+              "pairs", sum(r["pairs"] for r in comparisons), "GPU ms", sum(r["gpu_ms"] for r in comparisons))
+
+
+def worker(root, assets, index, task_name=None):
     import torch
 
     protocol = read_checkpoint(root / "protocol.json")
@@ -181,7 +240,12 @@ def worker(root, assets, index):
     if protocol != design(protocol["planner"], records) or (index == 0 and cf.planner() != protocol["planner"]):
         raise ValueError("frozen synthesis protocol differs")
     with torch.no_grad(), execution_lock(discovery.GPU):
+        if index < 0:
+            fixed(root, protocol, assets, -index-1)
+            return
         for name, task in protocol["tasks"].items():
+            if task_name and name != task_name:
+                continue
             path = root / name
             state = cf.prepare(path, task, protocol, assets, capture=samples)
             if index == 0:
@@ -189,11 +253,9 @@ def worker(root, assets, index):
                 continue
             frozen = dict(state, inputs=None)
             data = round_robin(path, frozen, protocol, records)
-            data = confirmation(path, state if index == -1 else frozen, data)
-            if index > 0:
-                direct = cf.contrasts(path, state, data["trials"], index)
-                cf.seal(path / f"direct-{index}.json", fingerprint(direct), True)
-                print("direct", index, name, flush=True)
+            direct = cf.contrasts(path, state, data["trials"], index)
+            cf.seal(path / f"direct-{index}.json", fingerprint(direct), True)
+            print("direct", index, name, flush=True)
 
 
 def account(data):
@@ -227,7 +289,27 @@ def account(data):
         }
         for key, names in owners.items()
     }
-    return results, cf.contributions(data["direct"], authors, verified)
+    credit = cf.contributions(data["direct"], authors, verified)
+    credit.update(experience.attribution(data["matches"], data["exposed"], policies,
+                                         credit["exclusive_memory"], verified))
+    return results, credit
+
+
+def confirmation_counts(trials):
+    """Count each compiled implementation once, before any timing-quality repeat."""
+    counts = Counter()
+    for trial in trials.values():
+        local = trial["visible"]["rows"]["local"]
+        check = local["attempts"][0]["check"]
+        record = check.get("execution")
+        if not record:
+            continue
+        counts["compiled"] += 1
+        counts["numerical_pass"] += int("numeric_error" in record)
+        counts["first_confirmed"] += int(check["passed"] and len(record["trace"]) == 1)
+        counts[record["actual"] or check["kind"]] += 1
+        counts["timed"] += int(bool(local["pairs"]))
+    return dict(counts)
 
 
 def replay(root, protocol, records):
@@ -236,10 +318,12 @@ def replay(root, protocol, records):
         not config["id"]
         or config["timeout"] != 75
         or config["max_tokens"] != 768
-        or design(config, records) != protocol
+        or design(config, records, protocol["version"]) != protocol
     ):
         raise ValueError("changed synthesis protocol")
     cf.seal(root / "snapshot.json", records, False)
+    if protocol["version"] >= 8:
+        fixed(root, protocol)
     totals = Counter()
     calls = {arm: [] for arm in cf.ARMS}
     rows = {}
@@ -247,6 +331,8 @@ def replay(root, protocol, records):
         path = root / name
         state = cf.prepare(path, task, protocol, None)
         data = round_robin(path, state, protocol, records)
+        if protocol["version"] >= 8:
+            print(name, "visible compiled", confirmation_counts(data["trials"]))
         print(name, "first pass", Counter(c["reason"] for c in data["choices"].values()))
         data = confirmation(path, state, data)
         direct = []
@@ -262,7 +348,8 @@ def replay(root, protocol, records):
             print(
                 k,
                 [
-                    (s, [(a, r["outcome"], r["pairs"]) for a, r in stage["rows"].items()])
+                    (s, [(a, r["attempts"][0]["check"].get("kind") or r["outcome"], r["pairs"])
+                         for a, r in stage["rows"].items()])
                     for s, stage in t.items()
                 ],
             )
@@ -284,7 +371,7 @@ def replay(root, protocol, records):
             calls[arm].extend(p["calls"])
             print(arm, p["keys"], data["choices"][arm]["reason"], rows[name][arm])
         for a, b in (("local", "memory"), ("agent", "combined")):
-            print(a, b, cf.transfer(a, b, rows[name]))
+            print(a, b, "paired outcome only", cf.transfer(a, b, rows[name]))
         stages = [s for t in data["trials"].values() for s in t.values()]
         comparisons = [r for batch in direct for r in batch.values() if r]
         print(
@@ -323,6 +410,9 @@ def replay(root, protocol, records):
             cf.wall_sum(x["rebuild_ms"] for x in selected),
             "delivery ms",
             cf.wall_sum(x["delivery_ms"] for x in selected),
+            "net ms by horizon",
+            {n: cf.wall_sum(x["full_net"][i] if x["full_net"] is not None else None for x in selected)
+             for i,n in enumerate(cf.HORIZONS)},
         )
     return rows
 
@@ -337,9 +427,10 @@ def run(root, assets):
         raise ValueError("missing planner")
     cf.seal(root / "protocol.json", protocol, True)
     cf.seal(root / "snapshot.json", records, True)
-    for index in (0, -1, 1, 2):
+    # Limit Kineto session history. The same serial GPU lock applies to each process.
+    for index, name in [(-1, ""), (-2, ""), (-3, ""), *((0, n) for n in protocol["tasks"]), (1, ""), (2, "")]:
         subprocess.run(
-            [sys.executable, "-m", "benchmarks.synthesis", str(root), str(assets), str(index)], check=True
+            [sys.executable, "-m", "benchmarks.synthesis", str(root), str(assets), str(index), name], check=True
         )
 
 
@@ -444,4 +535,4 @@ def samples(task, assets):
 if __name__ == "__main__":
     import sys
 
-    worker(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]))
+    worker(Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]), *sys.argv[4:])

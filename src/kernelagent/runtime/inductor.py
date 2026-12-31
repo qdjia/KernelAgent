@@ -13,6 +13,7 @@ from kernelagent.benchmarking.costs import assessment, cache_state, economics, r
 from kernelagent.benchmarking.pair import fingerprint
 from kernelagent.optimization import fusion, reduction
 from kernelagent.optimization.native import native_candidate
+from kernelagent.runtime import dispatch
 from kernelagent.runtime.inputs import MAX_WITNESSES, witness_indices
 from kernelagent.runtime.triton import Direct, launch_block, row_anchor, row_schedule, symbol
 
@@ -109,6 +110,8 @@ def failure_outcome(kind):
         return "environment_unavailable"
     if kind in ("compile", "wrapper", "graph_break", "timeout"):
         return "compile_failed"
+    if kind in ("profiler_unavailable", "empty_trace", "backend_fallback"):
+        return kind
     if kind in ("binary_mismatch", "dispatch_mismatch", "recompiled", "insufficient"):
         return kind
     return {"unconfirmed": "execution_unconfirmed", "execution": "execution_failed"}.get(kind, "correctness_failed")
@@ -153,7 +156,26 @@ def prepare(base, candidate, args, settings, identity):
             return out
 
         check = check_candidate(base, compiled.fn, args, settings, first=first)
-        if check["passed"]:
+        if check["passed"] and settings.get("scoped"):
+            phase = "confirmation"
+            evidence = dispatch.observe(compiled.fn, args, [kernel] if kernel else [], not kernel, exact=True)
+            record["trace"] = evidence
+            if len(evidence) == 2:
+                record["empty_trace_ms"] = evidence[0]["ms"]
+            work = evidence[-1].get("work", [])
+            record["kernels"] = len(work)
+            if kernel:
+                record["activity"] = [e["name"] for e in work]
+                record["launch_binary"] = compiled.last_binary
+            record["numeric_error"] = check["max_abs_error"]
+            record["witness_count"] = len(check["witnesses"])
+            record.update(calls=compiled.calls, graphs=compiled.graphs)
+            kind = execution_issue(record, kernel, settings["case"])
+            if kind:
+                check = dict(passed=False, kind=kind, reason=f"compiled dispatch: {kind}")
+            else:
+                record["actual"] = "triton" if kernel else "inductor"
+        elif check["passed"]:
             phase = "confirmation"
             torch.cuda.synchronize()
             expected = validation_calls(check)
@@ -251,8 +273,38 @@ def probe(env):
         return {**result, "free_bytes": torch.cuda.mem_get_info()[0]}
 
 
-def validate_preparation(check, identity, *, case=None, legacy=False, kernel=None):
+def execution_issue(record, kernel, case):
+    trace = record["trace"]
+    kind = dispatch.validate(trace, [kernel] if kernel else [], not kernel, exact=True)
+    if (record["kernels"] != len(trace[-1].get("work", []))
+            or type(record["witness_count"]) is not int
+            or record["witness_count"] != len(witness_indices(case)[:MAX_WITNESSES])
+            or record.get("empty_trace_ms") != (trace[0]["ms"] if len(trace) == 2 else None)):
+        raise ValueError("inconsistent dispatch counts or recheck time")
+    if record["graphs"] > 1:
+        return "recompiled"
+    if record["graphs"] != 1 or record["calls"] != 3 + record["witness_count"] + len(trace):
+        return "dispatch_mismatch" if kernel else "backend_fallback"
+    if kernel and record["launch_binary"] != record["binary"]:
+        return "binary_mismatch"
+    if kind:
+        return kind
+    work = trace[-1]["work"]
+    if kernel and (work[0]["grid"], work[0]["block"]) != dispatch.schedule(kernel, case):
+        return "dispatch_mismatch"
+
+
+def validate_preparation(check, identity, *, case=None, legacy=False, kernel=None, scoped=False):
     record = check["execution"]
+    if "trace" in record:
+        issue = execution_issue(record, kernel, case)
+        if (issue != check.get("kind") or check["passed"] != (issue is None)
+                or not valid_time(record["numeric_error"])
+                or check["passed"] and record["numeric_error"] != check["max_abs_error"]
+                or sum(t["ms"] for t in record["trace"]) > record["elapsed_ms"]):
+            raise ValueError("inconsistent scoped dispatch")
+    elif scoped and check["passed"]:
+        raise ValueError("missing scoped dispatch")
     if "empty_trace_ms" in record and (not valid_time(record["empty_trace_ms"])
                                       or record["empty_trace_ms"] + record["first_ms"] + record["wrapper_ms"] > record["elapsed_ms"]):
         raise ValueError("invalid execution recheck cost")
@@ -450,7 +502,8 @@ def evaluate(checks, measurements, plan, score, restart_failure=None):
         return dict(score=None, outcome="restart_failed", economics={}, restart_failure=restart_failure)
     value, outcome = score(checks, measurements)
     if outcome == "correctness_failed" and plan.get("contract", 0) >= 15:
-        outcome = failure_outcome(next(c["kind"] for c in checks.values() if not c["passed"]))
+        kind = next(c["kind"] for c in checks.values() if not c["passed"])
+        outcome = kind if kind == "execution_unconfirmed" and plan.get("version", 0) >= 9 else failure_outcome(kind)
     if not any("execution" in c for c in checks.values()):
         if value is not None and plan.get("compiler", {}).get("expected_calls"):
             value = min(m["baseline_ms"] / m["candidate_ms"] for m in measurements.values())
@@ -510,7 +563,7 @@ def deployment_decision(plan, winner, process):
     return winner, {"deployment": result}
 
 
-def restart_records(folder, case, identity, *, legacy=False, kernel=None):
+def restart_records(folder, case, identity, *, legacy=False, kernel=None, scoped=False):
     from kernelagent.runtime.trials import read_checkpoint
 
     prefix = f"restart-{case['name']}-"
@@ -520,7 +573,7 @@ def restart_records(folder, case, identity, *, legacy=False, kernel=None):
         if path not in paths:
             raise ValueError("non-contiguous runtime rebuilds")
         check = read_checkpoint(path, fingerprint([identity, index]))
-        validate_preparation(check, identity, case=case, legacy=legacy, kernel=kernel)
+        validate_preparation(check, identity, case=case, legacy=legacy, kernel=kernel, scoped=scoped)
         yield path, check
 
 
@@ -533,10 +586,10 @@ def restart_failure(records, binary=None):
             return dict(evidence=path.name, kind=check["kind"])
 
 
-def record_restart(folder, case, check, identity, *, kernel=None):
+def record_restart(folder, case, check, identity, *, kernel=None, scoped=False):
     from kernelagent.runtime.trials import cached
 
-    validate_preparation(check, identity, case=case, kernel=kernel)
+    validate_preparation(check, identity, case=case, kernel=kernel, scoped=scoped)
     prefix = f"restart-{case['name']}-"
     index = len(list(folder.glob(prefix + "*.json")))
     path = folder / f"{prefix}{index}.json"
