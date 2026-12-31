@@ -2,12 +2,13 @@
 
 from statistics import median
 
+from kernelagent.benchmarking.costs import MINIMUM_GAIN
 from kernelagent.benchmarking.pair import fingerprint
 from kernelagent.benchmarking.quality import intervals
 from kernelagent.runtime import program
 from kernelagent.runtime.trials import measure_pairs
 
-POLICY = dict(target_ms=2, blocks=[32, 64, 128], minimum_gain=0.02, repeats=1)
+POLICY = dict(target_ms=2, blocks=[32, 64, 128], minimum_gain=MINIMUM_GAIN, repeats=1)
 
 
 def calibrate(folder, plan, live=None):

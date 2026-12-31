@@ -78,7 +78,7 @@ def verdict(receipt, symbols, fx, *, exact=False):
         or any(
             e["device"] != receipt["device"]
             or type(e["stream"]) is not int
-            or not valid_time(e["duration_us"])
+            or not valid_time(e["duration_us"]) or e["duration_us"] == 0
             or not e["name"]
             for e in work
         )
@@ -96,7 +96,7 @@ def verdict(receipt, symbols, fx, *, exact=False):
         return "backend_fallback"
 
 
-def observe(fn, args, symbols, fx, *, exact=False, bind=False):
+def observe(fn, args, symbols, fx, *, exact=False, bind=False, reference=None):
     import torch
 
     # Warm the activity buffer outside the tagged invocation. These bookends
@@ -122,6 +122,9 @@ def observe(fn, args, symbols, fx, *, exact=False, bind=False):
         )
         if fx and bind and not failure:
             row["artifacts"] = graphs
+            if reference is not None:
+                # Correctness may invoke the wrapper several times. Never collapse different graphs.
+                row["warm_graphs"] = reference[:1] if all(g == reference[0] for g in reference) else reference
         row["prime"] = PRIME
         row["ms"] = (perf_counter() - start) * 1000
         attempts.append(row)
@@ -151,7 +154,7 @@ def validate(attempts, symbols, fx, *, exact=False, expected=None):
     for row in attempts[:-1]:
         if verdict(row, symbols, fx, exact=exact) not in ("empty_trace", "execution_unconfirmed"):
             raise ValueError("unexpected dispatch retry")
-    issue = verdict(attempts[-1], symbols, fx, exact=exact)
+    issue = verdict(attempts[-1], symbols, fx, exact=exact or (expected and expected.get("whole")))
     return issue or (mismatch(attempts[-1], expected) if expected else None)
 
 
@@ -186,12 +189,16 @@ def mismatch(row, expected):
         return "dispatch_mismatch"
     for event in row["work"]:
         geometry = expected["work"].get(event["name"])
+        if expected["work"] and not geometry and event["name"].startswith("_ka_"):
+            return "dispatch_mismatch"
         if geometry and any(event[k] != v for k, v in geometry.items()):
             return "dispatch_mismatch"
     if expected["compiled"]:
         graphs = row.get("artifacts")
         if not graphs or len(graphs) != 1:
             return "backend_fallback"
+        if "whole" in expected and row.get("warm_graphs") != graphs:
+            return "dispatch_mismatch"
         graph = graphs[0]
         keys = {e["correlation"]: e["fx"] for e in row["launches"] if e["fx"]}
         actual = [e["name"] for e in row["work"] if e["correlation"] in keys]

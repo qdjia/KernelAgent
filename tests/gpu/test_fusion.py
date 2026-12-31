@@ -115,9 +115,9 @@ class FusionTests(unittest.TestCase):
                         raise InterruptedError
 
                 with patch.object(trials,"save_result",interrupt), self.assertRaises(InterruptedError):
-                    discovery.run(root,source,pair_budget=20)
+                    discovery.run(root,source,pair_budget=20,version=10)
             pairs = {p:p.stat().st_mtime_ns for p in root.rglob("pairs/*.json")}
-            result = discovery.run(root,source,pair_budget=20)
+            result = discovery.run(root,source,pair_budget=20,version=10)
             self.assertEqual(len(pairs),result["used_pairs"])
             self.assertLessEqual(result["used_pairs"],20)
             self.assertIn(result["pilot"]["block"],(32,64,128))
@@ -126,6 +126,10 @@ class FusionTests(unittest.TestCase):
             self.assertEqual(pairs,{p:p.stat().st_mtime_ns for p in root.rglob("pairs/*.json")})
             with self.assertRaises(ValueError):
                 discovery.run(root,source.replace("1e-5","1e-4"),pair_budget=20)
+
+            short = discovery.run(root/"short", source, pair_budget=20, expected_calls=10000000)
+            self.assertEqual((short["used_pairs"], short["stop"]), (2, "pair_budget"))
+            self.assertFalse(short["trials"])
 
     def test_feedback_schedule_crash_sequence(self):
         source = "def op(x): return (x.sigmoid() * x + x) * 0.5\n"

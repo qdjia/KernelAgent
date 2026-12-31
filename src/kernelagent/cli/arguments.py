@@ -139,9 +139,11 @@ def parser():
     config.add_argument("--constraints", type=json.loads)
     config.add_argument("--inputs", type=Path)
     discover.add_argument("--run", type=Path, metavar="DIRECTORY", help="execute trusted code and verify optimized entry")
-    discover.add_argument("--agent", choices=("local", "selection", "feedback", "cost-aware", "adaptive", "early", "grid"), default="local",
+    discover.add_argument("--agent", choices=("local", "selection", "feedback", "cost-aware", "adaptive", "early", "grid", "neighbor"), default="local",
                           help="selection, feedback, cost-aware and adaptive authorize sending cut expressions and Visible facts to the planner")
     discover.add_argument("--max-candidates", dest="limit", type=int, choices=(1,2,3), default=3)
+    discover.add_argument("--max-model-calls", type=int, help="hard cap including corrections; does not authorize a model")
+    discover.add_argument("--full", action="store_true", help="print the complete run record")
     discover.add_argument("--pair-budget", type=int)
     discover.add_argument("--expected-calls", type=int, default=100000)
     discover.add_argument("--memory", help="read local verified experience from this database")

@@ -33,7 +33,7 @@ def signature(plan, cut):
                      escapes=len(cut["row"]["escapes"]), tolerance=[plan["timing"][k] for k in ("rtol","atol")])
     pattern = [[op,[v if isinstance(v,str) else "#" for v in args],dtype] for op,args,dtype in steps]
     # Reuse v4 signatures. Only schedules legal for the current region can transfer.
-    contract = 4 if plan["version"] in (5,6,7,8,9) else plan["version"]
+    contract = 4 if plan["version"] in (5,6,7,8,9) else min(10,plan["version"])
     platform = fingerprint([plan["runtime"], plan["environment"], p["config"], plan["timing"], contract])
     return dict(platform=platform, family=fingerprint([semantics,pattern]), semantics=fingerprint([semantics,steps]),
                 layout=layout, kernels=fact["kernels"], elements=fact["elements"],
@@ -63,7 +63,11 @@ def observations(root, result):
         if won:
             entry = (min(r["stats"]["speedup"] for rep in result["confirmation"]["repeats"] for r in rep["rows"].values())
                      if "confirmation" in result else min(s["score"] for s in trial["entry"].values()))
-        yield dict(source=source, candidate=trial["id"], signature=signature(plan,cuts[action["id"]]),
+        recipe = {}
+        if plan["version"] >= 11:
+            recipe = dict(version=11, delivery_ms=result["economics"]["delivery_ms"],
+                          evidence=fingerprint(result.get("confirmation")), reason=result["reason"])
+        yield dict(**recipe, source=source, candidate=trial["id"], signature=signature(plan,cuts[action["id"]]),
                    config={k:v for k,v in action.items() if k != "id"}, horizon=plan["expected_calls"],
                    outcome="deployed" if won else outcome,
                    cost_ms=round(sum(s["gpu_ms"] + s["check"].get("execution",{}).get("elapsed_ms",0)

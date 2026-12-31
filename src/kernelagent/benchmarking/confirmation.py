@@ -9,7 +9,7 @@ from time import perf_counter
 
 from kernelagent.agent.search import baseline_drift
 from kernelagent.benchmarking import reliability
-from kernelagent.benchmarking.costs import wall_sum
+from kernelagent.benchmarking.costs import signal, wall_sum
 from kernelagent.benchmarking.pair import fingerprint
 from kernelagent.runtime import dispatch, program
 from kernelagent.runtime.trials import cached, read_checkpoint, sysinfo
@@ -24,12 +24,9 @@ def budget(timing):
 
 def promising(row):
     # Only a point estimate for screening. No timing from this stage qualifies for delivery.
-    if row["outcome"] not in ("confirmed_improvement", "measurement_unstable", "inconclusive"):
-        return False
     attempts = row["attempts"] if "attempts" in row else [row, *row.get("retries", [])]
-    return (
-        all(r["check"]["passed"] and r["outcome"] != "measurement_path_changed" for r in attempts)
-        and attempts[0]["stats"]["speedup"] > 1 + reliability.POLICY["minimum_gain"]
+    return signal(row["outcome"], attempts[0].get("stats")) and all(
+        r["check"]["passed"] and r["outcome"] != "measurement_path_changed" for r in attempts
     )
 
 
@@ -64,13 +61,15 @@ def repeat(folder, plan, spec, key, index, inputs=None):
             path = root / f"{name}-scope.json"
             context = fingerprint([run, request, name])
             if live:
-                if request["fx"] and not path.exists():
-                    candidate(*inputs[name])
+                bind = request["fx"] and plan["version"] >= 11
+                with dispatch.observe_graphs(bind) as graphs:
+                    if request["fx"] and not path.exists():
+                        candidate(*inputs[name])
                 cached(
                     path,
                     context,
                     lambda: dispatch.observe(
-                        candidate, inputs[name], request["symbols"], request["fx"], bind=True
+                        candidate, inputs[name], request["symbols"], request["fx"], bind=True, reference=graphs if bind else None
                     ),
                 )
             attempts = read_checkpoint(path, context)
@@ -94,6 +93,8 @@ def repeat(folder, plan, spec, key, index, inputs=None):
         pairs += result["pairs"]
         gpu += result["gpu_ms"]
     receipt = dict(rows=rows, pairs=pairs, gpu_ms=gpu, block=pilot["block"])
+    if plan["version"] >= 11:
+        receipt.update(repeat=index, freeze=plan["freeze"], calibration=fingerprint(pilot))
     if mixed:
         receipt["interrupted"] = True
     seal(root / "done.json", receipt, live)
@@ -103,6 +104,8 @@ def repeat(folder, plan, spec, key, index, inputs=None):
 def adjudicate(repeats, observations):
     if len(repeats) != REPETITIONS:
         raise ValueError("incomplete independent measurements")
+    if any("repeat" in r for r in repeats) and [r.get("repeat") for r in repeats] != list(range(REPETITIONS)):
+        raise ValueError("invalid confirmation order")
     if any(r.get("interrupted") for r in repeats):
         return None, "interrupted_measurement"
     failures = [
@@ -130,7 +133,7 @@ def confirm(path, spec, plan, key, action, launches, selection, inputs, *, diagn
     folder = path / key
     live = bool(inputs)
     freeze = dict(
-        protocol=10,
+        protocol=plan["version"],
         candidate=key,
         action=action,
         selection=selection,

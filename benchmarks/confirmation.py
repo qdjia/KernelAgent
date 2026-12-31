@@ -153,6 +153,8 @@ def decide(path, state, arms, trials, actions):
                 pairs=choice["pairs"] + result["pairs"],
                 trial_ms=costs.wall_sum([choice["trial_ms"], result["wall_ms"]]),
             )
+    if state["plan"]["version"] >= 11:
+        state["receipts"] = results
     return choices, {k: r["deployment"] for k, r in results.items() if "deployment" in r}
 
 
@@ -196,6 +198,48 @@ def design(planner, records):
     )
 
 
+def scores(data):
+    rows = {}
+    for arm, p in data["policies"].items():
+        choice = data["choices"][arm]
+        key = choice["selected"]
+        deployed = data["deployments"].get(key, {})
+        model = p["costs"]
+        calls = p["calls"]
+        first = [c for c in calls if c["turn"] > 0]
+        accepted = {abs(c["turn"]) for c in calls if c["status"] == "validated"}
+        proposed = {
+            s["key"] for s in p["trace"] if s["key"] and s["decision"][0]["proposed"] == s["executed"]
+        }
+        won = choice["reason"] == "passed"
+        rows[arm] = dict(
+            primary=key,
+            reason=choice["reason"],
+            deployed=won,
+            model_authored=won and key in proposed,
+            changed=sum(
+                s["key"] in proposed and s["executed"] != s["decision"][0]["effective"]
+                for s in p["trace"]
+            ),
+            original=len(first),
+            legal=sum(c["status"] == "validated" for c in first),
+            corrected=len(accepted),
+            duplicates=sum(c.get("detail", "").startswith("duplicate schedule") for c in calls),
+            fallbacks=len(first) - len(accepted),
+            deployment_speedup=deployed.get("speedup"),
+            calls=model["model_calls"],
+            tokens=model["tokens"],
+            model_ms=model["model_ms"],
+            **cf.arm_cost(
+                data["setup"],
+                dict(choice, pairs=choice["pairs"] + data["pilot"]["pairs"]),
+                model,
+                deployed,
+            ),
+        )
+    return rows
+
+
 def study(root, protocol=None, assets=None):
     live = bool(assets)
     records = controls(root, assets)
@@ -232,45 +276,9 @@ def study(root, protocol=None, assets=None):
         path = root / name
         state = cf.prepare(path, task, expected, assets, capture=synthesis.samples)
         data = synthesis.round_robin(path, state, expected, records, decide=decide)
-        rows = report[name] = {}
-        for arm, p in data["policies"].items():
-            choice = data["choices"][arm]
-            key = choice["selected"]
-            deployed = data["deployments"].get(key, {})
-            model = p["costs"]
-            calls = p["calls"]
-            first = [c for c in calls if c["turn"] > 0]
-            accepted = {abs(c["turn"]) for c in calls if c["status"] == "validated"}
-            proposed = {
-                s["key"] for s in p["trace"] if s["key"] and s["decision"][0]["proposed"] == s["executed"]
-            }
-            won = choice["reason"] == "passed"
-            rows[arm] = dict(
-                primary=key,
-                reason=choice["reason"],
-                deployed=won,
-                model_authored=won and key in proposed,
-                changed=sum(
-                    s["key"] in proposed and s["executed"] != s["decision"][0]["effective"]
-                    for s in p["trace"]
-                ),
-                original=len(first),
-                legal=sum(c["status"] == "validated" for c in first),
-                corrected=len(accepted),
-                duplicates=sum(c.get("detail", "").startswith("duplicate schedule") for c in calls),
-                fallbacks=len(first) - len(accepted),
-                deployment_speedup=deployed.get("speedup"),
-                calls=model["model_calls"],
-                tokens=model["tokens"],
-                model_ms=model["model_ms"],
-                **cf.arm_cost(
-                    data["setup"],
-                    dict(choice, pairs=choice["pairs"] + data["pilot"]["pairs"]),
-                    model,
-                    deployed,
-                ),
-            )
-            print(name, arm, rows[arm], flush=True)
+        rows = report[name] = scores(data)
+        for arm, row in rows.items():
+            print(name,arm,row,flush=True)
         releases = {
             r["primary"]: fingerprint(data["deployments"][r["primary"]])
             for r in rows.values()

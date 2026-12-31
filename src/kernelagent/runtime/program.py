@@ -60,6 +60,8 @@ def compare(folder, scene, plan, binding, case, live=None, *, kernel=None, compi
     if plan["version"] >= 10:
         case = dict(case, device_index=plan["device_index"])
     timing = plan["timing"]
+    if plan["version"] >= 11 and compiled:
+        case["whole"] = True
     binding = dict(binding, scenario=scene, interval=dict(calls_per_sample=timing["block_size"]))
     if compiled:
         binding.update(execution_id=fingerprint(binding), calls_per_arm=inductor.calls_per_arm(timing))
@@ -170,9 +172,12 @@ def deploy(folder, spec, inputs, timing, identity, runtime, *, source=None, symb
                 fn(*args)
                 torch.cuda.synchronize()
                 first[name].append((perf_counter()-start)*1000)
-            check = checks[name] = check_candidate(original, candidate, args, timing)
+            bind = fx and launches and "whole" in launches[name]
+            with dispatch.observe_graphs(bind) as graphs:
+                check = checks[name] = check_candidate(original, candidate, args, timing)
             if check["passed"] and (symbols or fx):
-                check["dispatch"] = dispatch.observe(candidate, args, symbols, fx, bind=bool(launches))
+                check["dispatch"] = dispatch.observe(candidate, args, symbols, fx, bind=bool(launches),
+                                                      reference=graphs if bind else None)
                 issue = dispatch.validate(check["dispatch"], symbols, fx, expected=launches and launches[name])
                 if issue:
                     return dict(failure="execution", kind=issue, scenario=name)

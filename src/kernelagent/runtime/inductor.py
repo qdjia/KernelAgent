@@ -155,11 +155,14 @@ def prepare(base, candidate, args, settings, identity):
             phase = "execution"
             return out
 
-        check = check_candidate(base, compiled.fn, args, settings, first=first)
+        bind = not kernel and "whole" in settings.get("case", {})
+        with dispatch.observe_graphs(bind) as graphs:
+            check = check_candidate(base, compiled.fn, args, settings, first=first)
         if check["passed"] and settings.get("scoped"):
             phase = "confirmation"
             evidence = dispatch.observe(compiled.fn, args, [kernel] if kernel else [], not kernel, exact=True,
-                                        bind="device_index" in settings["case"])
+                                        bind="device_index" in settings["case"],
+                                        reference=graphs if bind else None)
             record["trace"] = evidence
             if len(evidence) == 2:
                 record["empty_trace_ms"] = evidence[0]["ms"]
@@ -278,6 +281,8 @@ def execution_issue(record, kernel, case):
     trace = record["trace"]
     expected = (dict(device=case["device_index"], work={}, compiled=not kernel)
                 if "device_index" in case else None)
+    if "whole" in case and not kernel:
+        expected["whole"] = True
     kind = dispatch.validate(trace, [kernel] if kernel else [], not kernel, exact=True, expected=expected)
     if (record["kernels"] != len(trace[-1].get("work", []))
             or type(record["witness_count"]) is not int

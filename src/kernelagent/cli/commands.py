@@ -149,6 +149,7 @@ def main() -> int:
                         request = dict(source=source, entry=args.entry, constraints=args.constraints,
                                        settings=load_object(args.inputs) if args.inputs else None,
                                        agent=args.agent, memory=args.memory, limit=args.limit, pair_budget=args.pair_budget,
+                                       model_limit=args.max_model_calls, full=args.full,
                                        expected_calls=args.expected_calls)
                         return subprocess.run([sys.executable, "-m", "kernelagent.agent.discovery", str(args.run)],
                                               input=json.dumps(request).encode(), timeout=900).returncode

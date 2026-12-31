@@ -2,6 +2,8 @@ import math
 import os
 from decimal import Decimal
 from pathlib import Path
+from statistics import median
+
 from kernelagent.analysis.graph import valid_time
 
 
@@ -154,4 +156,55 @@ def delivery(deployment, cost):
     recheck = deployment.get("recheck_ms", 0)
     full = wall_sum((cost, recheck))
     values = net(deployment, full)
-    return dict(rebuild_ms=recheck, delivery_ms=full, full_payback=values["payback"], full_net=values["utility"])
+    return dict(
+        rebuild_ms=recheck, delivery_ms=full, full_payback=values["payback"], full_net=values["utility"]
+    )
+
+
+# Frozen medians (ms, rounded) from portfolio/confirmation.zip on the 4060 Laptop.
+# Visible includes compilation, trace and local + whole-entry pairs. These are
+# planning estimates, never substituted for observed costs in ROI accounting.
+PRIOR = dict(visible=2248, selection=1883, confirm=2 * 5260, final=3319, rebuild=3277, planner=2542)
+
+
+def marginal(plan, history, model, pairs):
+    """Bound future savings only. A spent second cannot change the cost of another trial."""
+    entries = [t for t in history if "baseline_ms" in t.get("entry", {}) and t["entry"]["passed"]]
+    best = min(entries, key=lambda t: t["entry"]["candidate_ms"], default=None)
+    base = median(t["entry"]["baseline_ms"] for t in entries) if entries else plan["pilot_ms"]
+    current = min(base, best["entry"]["candidate_ms"]) if best else base
+    # Confirmation is a common future cost if we can already submit an entry.
+    viable = any(screenable(t) for t in entries)
+    downstream = sum(PRIOR[k] for k in ("confirm", "final", "rebuild"))
+    next_ms = PRIOR["visible"] + PRIOR["selection"] + (0 if viable else downstream)
+    return dict(
+        source="v10/4060 median; small sample",
+        best=best["candidate"] if best and current < base else None,
+        submit=viable,
+        baseline_ms=base,
+        current_ms=current,
+        spent_gpu_ms=sum(t["gpu_ms"] for t in history),
+        spent_api_ms=model["model_ms"],
+        slots=plan["limit"] - len(history),
+        pairs=pairs,
+        requests=plan["model_limit"] - model["model_calls"],
+        horizon=plan["expected_calls"],
+        upper_ms=current * plan["expected_calls"],
+        next_ms=next_ms,
+        planner_ms=PRIOR["planner"],
+    )
+
+
+MINIMUM_GAIN = 0.02
+
+
+def signal(outcome, stats):
+    return outcome in ("confirmed_improvement", "measurement_unstable", "inconclusive") and (
+        stats["speedup"] > 1 + MINIMUM_GAIN
+    )
+
+
+def screenable(trial):
+    return all(
+        trial.get(k, {}).get("passed") and signal(trial[k]["outcome"], trial[k]) for k in ("local", "entry")
+    )

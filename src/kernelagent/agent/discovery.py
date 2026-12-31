@@ -26,7 +26,7 @@ SCENES = ("visible", "selection", "final")
 
 
 def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
-        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=10):
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=11, model_limit=None):
     begin = perf_counter()
     import torch
 
@@ -53,7 +53,7 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
             plan = dict(version=version, source=source, entry=spec["entry"], runtime=sysinfo(), timing=timing,
                         environment=inductor.environment(), inputs=metadata, origin=origin, agent=agent,
                         expected_calls=expected_calls, compiler=dict(expected_calls=expected_calls), contract=22,
-                        model=model_settings("planner")["planner_model"] if agent not in OFFLINE else None,
+                        model=model_settings("planner")["planner_model"] if agent not in OFFLINE and model_limit != 0 else None,
                         limit=limit, budget=pair_budget if pair_budget is not None else unit*(4*limit+2))
             if version >= 7:
                 plan["measurement"] = reliability.POLICY
@@ -65,11 +65,18 @@ def run(root, source, entry=None, constraints=None, settings=None, *, captured=N
                 plan["device_index"] = torch.cuda.current_device()
                 if pair_budget is None:
                     plan["budget"] += confirmation.budget(timing)
+            if version >= 11:
+                cap = 0 if agent in OFFLINE else limit
+                plan["model_limit"] = cap if model_limit is None else model_limit
+                if type(plan["model_limit"]) is not int or not 0 <= plan["model_limit"] <= cap:
+                    raise ValueError(f"max-model-calls must be 0..{cap} for {agent}")
+            elif model_limit is not None:
+                raise ValueError("start a new run to change model budget")
             if version >= 4:
                 plan["memory"] = memory is not None
             if not 1 <= limit <= 3 or plan["budget"] < unit or expected_calls < 1:
                 raise ValueError(f"expected 1..3 candidates, positive horizon and at least {unit} pairs")
-            if agent not in OFFLINE and not plan["model"]:
+            if agent not in OFFLINE and plan.get("model_limit",limit) and not plan["model"]:
                 raise ValueError("provide the authorized planner using uv run --env-file .env")
             if fingerprint(cached(root/"plan.json", fingerprint(plan), lambda: plan)[0]) != fingerprint(plan):
                 raise ValueError("stored plan differs")
@@ -169,7 +176,12 @@ def launch_contract(plan, spec, cut, action, cases):
                 expected = [args[0]["shape"]] * len(args)
             if [arg["shape"] for arg in args] != expected:
                 raise ValueError("inconsistent launch input shapes")
-    return dispatch.contract(symbol, cases, plan["device_index"], compiled=action["route"] == "inductor")
+    launches = dispatch.contract(symbol, cases, plan["device_index"], compiled=action["route"] == "inductor")
+    if plan["version"] >= 11:
+        whole = cut["row"]["span"] == [0, len(regions.parse(plan["source"], plan["entry"], normalize=True)[1])]
+        for row in launches.values():
+            row["whole"] = whole
+    return launches
 
 
 def evidence(result, version):
@@ -233,6 +245,11 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
         remaining -= pilot["pairs"]
         unit *= 1 + reliability.POLICY["repeats"]
         plan = dict(plan, timing=dict(plan["timing"], block_size=pilot["block"]), pilot=pilot, context=context)
+    economic = plan["version"] >= 11
+    if economic:
+        plan["pilot_ms"] = pilot["center_ms"]
+        startup = costs.marginal(plan, [], call_metrics([]), remaining-reserve)
+        viable = startup["upper_ms"] > startup["next_ms"]
     trace = [] if plan["version"] >= 5 else None
     calls, history, trials = [], [], []
     boundaries, drift, patches = {}, {}, {}
@@ -302,16 +319,21 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
 
     stop = "candidate_limit"
     # Reserve Selection for every promising path before offering another Visible experiment.
-    reserved = reserve if remaining >= 4*unit + reserve else 0
+    reserved = reserve if economic or remaining >= 4*unit + reserve else 0
     for _ in range(plan["limit"]):
-        if remaining-reserved < unit or independent_gate and history and remaining-reserved < 4*unit:
+        if economic and not viable and plan["agent"] not in ("feedback", "selection"):
+            stop = "horizon_too_short"
+            break
+        required = 4*unit if economic or independent_gate and history else unit
+        if remaining-reserved < required:
             stop = "pair_budget"
             break
         action = choose(root, plan, cuts, history, calls, remaining-reserved, replay, memory=hints, trace=trace)
         if not action or action["route"] == "stop":
             stop = "agent_stop" if action else "no_more_routes"
             if trace and trace[-1]["reason"] in ("visible_entry_passed", "cannot_validate_entry",
-                                                "remaining_savings_below_spend"):
+                                                "remaining_savings_below_spend", "no_marginal_headroom",
+                                                "submit_retested_recipe", "submit_stable_entry"):
                 stop = trace[-1]["reason"]
             if hints and hints.get("early_stop"):
                 stop = "retested_entry_passed"
@@ -382,12 +404,14 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
                   public=history, reason="global_instability" if blocked else "no_confirmed_entry")
     if reliable:
         result["pilot"] = pilot
+    if economic:
+        result["startup"] = dict(startup, worthwhile=viable, affordable=plan["budget"]>=2+4*unit+reserve)
     if independent_gate:
         result["exploration_drift"] = sorted(drifted)
         if blocked:
             result["reason"] = "measurement_path_changed"
         elif not winners:
-            result["reason"] = "pair_budget" if stop == "pair_budget" else "no_promising_entry"
+            result["reason"] = stop if stop in ("pair_budget","horizon_too_short") else "no_promising_entry"
     if winners and not blocked:
         winner = max(winners, key=lambda t:min(r["stats"]["speedup"] if independent_gate else r["score"]
                                                for r in t["entry"].values()))
@@ -401,6 +425,8 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
                     contracts = launch_contract(plan, spec, cuts[key], action, boundaries[key][0])
                     for name, contract in contracts.items():
                         scene = launches.setdefault(name, dict(device=contract["device"], work={}, compiled=False))
+                        if "whole" in contract:
+                            scene["whole"] = contract["whole"]
                         scene["work"].update(contract["work"])
                         scene["compiled"] |= contract["compiled"]
                 confirmed = confirmation.confirm(root, spec, plan, winner["id"], actions, launches,
@@ -443,13 +469,16 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9, 10)
+    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
             or (plan["version"] >= 4 and type(plan.get("memory")) is not bool)
             or (plan["version"] < 4 and "memory" in plan)
             or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
             or plan["agent"] not in (*OFFLINE, "selection", "feedback", "cost-aware", "adaptive")
             or plan["version"] < 5 and plan["agent"] in ("adaptive", "early", "grid")
-            or plan["version"] >= 5 and ((plan["agent"] in OFFLINE) != (plan["model"] is None))
+            or 5 <= plan["version"] < 11 and ((plan["agent"] in OFFLINE) != (plan["model"] is None))
+            or plan["version"] >= 11 and (type(plan["model_limit"]) is not int
+                or not 0 <= plan["model_limit"] <= (0 if plan["agent"] in OFFLINE else plan["limit"])
+                or bool(plan["model_limit"]) != bool(plan["model"]))
             or not 1 <= plan["limit"] <= 3 or plan["expected_calls"] < 1
             or len({fingerprint(plan["inputs"][k]) for k in SCENES}) != 3):
         raise ValueError("unknown region protocol")
@@ -499,6 +528,8 @@ def verify(root):
         raise ValueError("unexpected decision or measurement outside the search budget")
     if not result["recommended"] and any((root/name).exists() for name in ("experiment.py", "experiment.diff")):
         raise ValueError("unverified entry exposed as a deployment")
+    if plan["version"] >= 11 and result["costs"]["model_calls"] > plan["model_limit"]:
+        raise ValueError("model request limit exceeded")
     if fingerprint(result) != fingerprint(saved):
         raise ValueError("program result differs from sealed evidence")
     if plan["version"] == 2:
@@ -533,5 +564,56 @@ def rebuild(root, captured=None):
     return confirmation
 
 
+def brief(root, result):
+    """Separate deployment after search from the full investment decision."""
+    key = result.get("selected")
+    summary = {k: result[k] for k in ("recommended", "reason", "stop", "used_pairs")}
+    summary.update(
+        selected=key,
+        startup={
+            k: result["startup"][k] for k in ("horizon", "upper_ms", "next_ms", "worthwhile", "affordable")
+        },
+        costs={
+            k: result["costs"][k] for k in ("model_calls", "model_ms", "tokens", "model_durations_unknown")
+        },
+        economics={
+            k: result["economics"][k] for k in ("search_ms", "rebuild_ms", "delivery_ms", "full_payback")
+        },
+        record=str(root / "region.json"),
+    )
+    if "confirmation" in result:
+        summary["confirmation"] = result["confirmation"]["reason"]
+    if key:
+        action = next(t for t in result["trials"] if t["id"] == key).get("action")
+        summary.update(
+            code=str(root / "experiment.py"),
+            action=action,
+            candidate_type=action["route"] if action else "joint",
+            speedup_with_startup=result["deployment"]["speedup"],
+        )
+        if "confirmation" in result:
+            rows = result["confirmation"]["repeats"]
+            summary["steady_speedups"] = {
+                k: [r["rows"][k]["stats"]["speedup"] for r in rows] for k in confirmation.SCENES
+            }
+            process = read_checkpoint(root / key / "deployment.json", result["deployment"]["identity"])
+            summary.update(
+                setup_ms=process["setup_ms"],
+                first_ms=process["first_ms"],
+                deployment_payback=costs.net(result["deployment"], 0)["payback"],
+                passed_final_and_rebuild=result["deployment"]["verified"],
+            )
+            payback = result["economics"]["full_payback"]
+            summary["full_roi_positive"] = (
+                None if payback is None else payback <= result["startup"]["horizon"]
+            )
+    summary["advice"] = "deploy_verified_candidate" if key else "keep_original"
+    return summary
+
+
 if __name__ == "__main__":
-    print(json.dumps(run(Path(sys.argv[1]), **json.load(sys.stdin)), indent=2))
+    request = json.load(sys.stdin)
+    full = request.pop("full", True)
+    root = Path(sys.argv[1])
+    result = run(root, **request)
+    print(json.dumps(result if full or "startup" not in result else brief(root, result), indent=2))

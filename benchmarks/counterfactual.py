@@ -422,16 +422,18 @@ def decisions(path, state, policies, trials):
     return chosen, deployments
 
 
-def contrasts(path, state, trials, index):
-    """Post-selection only. Compare every distinct pair of checked entries, reversing order by process."""
+def contrasts(path, state, trials, index, *, scene='visible', published=False):
+    """Post-selection only. Compare every distinct pair of checked entries, reversing order by repeat."""
     from itertools import combinations
 
     live = bool(state["inputs"])
     rows = {}
     for a, b in combinations(trials, 2):
-        entry = [trials[k]["visible"]["rows"].get("entry") for k in (a, b)]
         name = a + "-" + b
-        if not all(row and all(r["check"]["passed"] for r in row["attempts"]) for row in entry):
+        if not published and not all(
+            (row := trials[k]["visible"]["rows"].get("entry")) and all(r["check"]["passed"] for r in row["attempts"])
+            for k in (a, b)
+        ):
             rows[name] = None
             continue
         left, right = (a, b) if index == 1 else (b, a)
@@ -439,10 +441,11 @@ def contrasts(path, state, trials, index):
         if live:
             current = (
                 *(program.entry(path / k / "experiment.py", state["spec"]) for k in (left, right)),
-                state["inputs"]["visible"],
+                state["inputs"][scene],
             )
+        folder = state.get("direct_root", path) / "direct" / name / str(index)
         rows[name] = compare(
-            path / "direct" / name / str(index), dict(state["plan"], contrast=index), "visible", left, right, current
+            folder, dict(state["plan"], contrast=index), scene, left, right, current, diagnostic_retry=not published
         )
     return rows
 
@@ -731,6 +734,9 @@ def study(root, *, publish=None):
 
 def replay(root):
     protocol = read_checkpoint(root / "protocol.json")
+    if protocol["version"] == 11:
+        from benchmarks.economy import evaluate
+        return evaluate(root, protocol)
     if protocol["version"] == 10:
         from benchmarks.confirmation import study as confirm_study
         return confirm_study(root, protocol)

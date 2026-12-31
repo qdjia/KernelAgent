@@ -53,11 +53,11 @@ def round_robin(path, state, protocol, records, *, decide=None):
     cuts = state["cuts"]
     matches = experience.retrieve(read_checkpoint(path / "plan.json"), cuts, records)
     exposed = False
-    arms = {a: dict(keys=[first], calls=[], trace=[], active=a != "early") for a in cf.ARMS}
+    arms = {a: dict(keys=[first], calls=[], trace=[], active=a != "early") for a in protocol["policies"]}
     for turn in range(2, SLOTS + 1):
         actions = {}
         proposals = {}
-        for arm, mode in cf.ARMS.items():
+        for arm, mode in protocol["policies"].items():
             p = arms[arm]
             if not p["active"]:
                 continue
@@ -74,6 +74,9 @@ def round_robin(path, state, protocol, records, *, decide=None):
                 runtime=public["runtime"],
                 model=protocol["planner"]["id"],
             )
+            if protocol["version"] >= 11:
+                policy.update(model_limit=protocol["model_limit"] if mode=="adaptive" else 0,
+                              pilot_ms=state["plan"]["frozen"]["pilot"]["center_ms"])
             folder = path / arm
             if live:
                 folder.mkdir(exist_ok=True)
@@ -522,7 +525,34 @@ def samples(task, assets):
         with ExitStack() as hooks:
             x = tokenizer(prompt, return_tensors="pt").to("cuda")
             args, outputs = [], []
-            if origin["site"] == "input_layernorm":
+            if origin["site"] == "rotate_query":
+                from transformers.models.llama.modeling_llama import apply_rotary_pos_emb, rotate_half
+
+                def capture_query(mod, inputs, kwargs):
+                    hidden = kwargs["hidden_states"]
+                    q = mod.q_proj(hidden).view(1, hidden.shape[1], -1, mod.head_dim).transpose(1, 2)
+                    cos, sin = kwargs["position_embeddings"]
+                    # One real head; rotation and layout preparation are outside this arithmetic cut.
+                    head = q[0, 0].contiguous()
+                    args.extend([head, cos[0].contiguous(), rotate_half(head), sin[0].contiguous()])
+                    outputs.append(apply_rotary_pos_emb(q, q, cos, sin)[0][:, 0])
+
+                hooks.enter_context(layer.self_attn.register_forward_pre_hook(capture_query, with_kwargs=True))
+            elif origin["site"] == "residual_post_norm":
+                def residual(mod, inputs, out):
+                    args.append(inputs[0].flatten(0,1))
+
+                def branch(mod, inputs, out):
+                    args.append(out[0].flatten(0,1))
+
+                def post(mod, inputs, out):
+                    args.append(mod.weight)
+                    outputs.append(out)
+
+                hooks.enter_context(layer.input_layernorm.register_forward_hook(residual))
+                hooks.enter_context(layer.self_attn.register_forward_hook(branch))
+                hooks.enter_context(layer.post_attention_layernorm.register_forward_hook(post))
+            elif origin["site"] == "input_layernorm":
 
                 def norm_hook(mod, inputs, out):
                     args.extend([inputs[0].flatten(0, 1), mod.weight])

@@ -346,6 +346,45 @@ class PortfolioTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "freeze.json"):
                     confirmation.confirm(*args, None, diagnostic=True)
 
+    def test_rebuild_interruption_never_reopens_confirmation(self):
+        import json
+        from unittest.mock import patch
+        from zipfile import ZipFile
+        from benchmarks import counterfactual as cf
+        from kernelagent.benchmarking import confirmation
+        from kernelagent.runtime import program
+        from kernelagent.runtime.trials import read_checkpoint
+
+        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/economy.zip") as archive:
+            root = Path(tmp)
+            for name in archive.namelist():
+                if name == "protocol.json" or name.startswith("prenorm/"):
+                    archive.extract(name, root)
+            path = root/"prenorm"
+            protocol = read_checkpoint(root/"protocol.json")
+            state = cf.prepare(path, protocol["tasks"]["prenorm"], protocol, None)
+            key = read_checkpoint(path/"metrics.json")["arms"]["local"]["primary"]
+            folder = path/key
+            freeze = read_checkpoint(folder/"freeze.json")
+            args = path, state["spec"], state["plan"], key, freeze["action"], freeze["launches"], freeze["selection"]
+            reply = json.loads((folder/"recheck.json").read_text())["result"]
+            for file in ("recheck.json", "recheck-wall.json"):
+                (folder/file).unlink()
+            with patch.object(confirmation.subprocess, "run", side_effect=AssertionError), patch.object(
+                program, "independent_process", side_effect=[InterruptedError, reply]
+            ) as rebuild:
+                with self.assertRaises(InterruptedError):
+                    confirmation.confirm(*args, {"resident": True})
+                result = confirmation.confirm(*args, {"resident": True})
+                self.assertEqual(result["reason"], "passed")
+                self.assertEqual(result["pairs"], freeze["pairs"])
+                self.assertEqual(result, confirmation.confirm(*args, None))
+                self.assertEqual(rebuild.call_count, 2)
+                # A valid receipt cannot be substituted for the other independent process.
+                shutil.copyfile(folder/"confirm/0/done.json", folder/"confirm/1/done.json")
+                with self.assertRaisesRegex(ValueError, "done.json"):
+                    confirmation.confirm(*args, None)
+
     def test_public_release_replays_from_independent_measurements(self):
         from contextlib import redirect_stdout
         from zipfile import ZipFile

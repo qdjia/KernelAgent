@@ -1098,6 +1098,8 @@ class SharedMeasurementTests(unittest.TestCase):
         self.assertEqual(confirmation.adjudicate([repeat]*2, [measurement(1),measurement(3)]), (None,"baseline_drift"))
         with self.assertRaises(ValueError):
             confirmation.adjudicate([repeat]*3, [])
+        with self.assertRaisesRegex(ValueError, "order"):
+            confirmation.adjudicate([dict(repeat, repeat=0)]*2, [])
 
     def test_compiled_wrapper_matches_all_and_only_its_launches(self):
         from kernelagent.runtime.dispatch import validate
@@ -1109,7 +1111,128 @@ class SharedMeasurementTests(unittest.TestCase):
                    launches=[dict(correlation=i, fx="frozen") for i in range(2)],
                    artifacts=[dict(key="frozen", symbols=["a","b"])])
         self.assertIsNone(validate([row], [], True, exact=True, expected=expected))
+        strict = dict(expected,whole=True)
+        row["warm_graphs"] = deepcopy(row["artifacts"])
+        self.assertIsNone(validate([row],[],True,expected=strict))
+        for field in ("duration", "extra", "consistent_forgery"):
+            bad = deepcopy(row)
+            if field == "duration":
+                bad["work"][0]["duration_us"] = 0
+            elif field == "extra":
+                bad["work"].append(dict(work[0],name="unrelated",correlation=3))
+                bad["launches"].append(dict(correlation=3,fx=None))
+                bad["kernels"] += 1
+                self.assertIsNone(validate([bad],[],True,expected=dict(strict,whole=False)))
+            else:
+                bad["artifacts"][0].update(key="other",symbols=["new","b"])
+                bad["work"][0]["name"] = "new"
+                for e in bad["launches"]:
+                    e["fx"] = "other"
+            self.assertTrue(validate([bad],[],True,expected=strict))
         for field, change in (("fx","unrelated"), ("name","unrelated"), ("fx",None)):
             bad = deepcopy(row)
             bad["work" if field == "name" else "launches"][1][field] = change
             self.assertTrue(validate([bad], [], True, exact=True, expected=expected))
+
+    def test_next_cost_is_incremental_and_requests_have_a_hard_cap(self):
+        from kernelagent.agent import regions
+        from kernelagent.runtime import trials
+
+        plan = dict(
+            version=11,
+            agent="adaptive",
+            limit=3,
+            model_limit=1,
+            model="fake",
+            pilot_ms=0.1,
+            runtime=dict(device="gpu"),
+            timing=dict(rounds=3),
+            shared="public",
+            inputs=dict(selection="hidden", final="secret"),
+        )
+        cuts = dict(
+            r=dict(
+                fact=dict(
+                    id="r", tiles=[2], block=512, axis=-1, kernels=4, inputs={}, expression="x.sum(-1)"
+                ),
+                program=dict(anchor=0, visible=dict(width=505)),
+                routes=["triton"],
+                weighted=None,
+            )
+        )
+        failure = dict(
+            passed=True, outcome="performance_regression", baseline_ms=0.1, candidate_ms=0.2, speedup=0.5
+        )
+        row = dict(action=dict(id="r", route="triton"), candidate="p", local=failure, entry=failure)
+        reply = dict(region="r", transforms=[dict(rows=2), dict(warps=4)], evidence="E1")
+        for horizon, spent, reason in (
+            (1, 0, "no_marginal_headroom"),
+            (225000, 0, "planner_not_economic"),
+            (1000000, 1e9, "visible_feedback"),
+        ):
+            with (
+                self.subTest(horizon=horizon),
+                TemporaryDirectory() as tmp,
+                patch(
+                    "kernelagent.agent.regions.model_settings",
+                    return_value=model_settings(planner_model="fake"),
+                ),
+                patch(
+                    "kernelagent.agent.decision.bounded_complete",
+                    return_value=ModelReply(json.dumps(reply), {}),
+                ) as api,
+            ):
+                args = (Path(tmp), dict(plan, expected_calls=horizon), cuts, [dict(row, gpu_ms=spent)])
+                if reason == "visible_feedback":
+                    save = trials.save_result
+
+                    def crash(path, data):
+                        save(path, data)
+                        raise InterruptedError
+
+                    with patch.object(trials, "save_result", crash), self.assertRaises(InterruptedError):
+                        regions.choose(*args, [], 144, False)
+                trace = []
+                action = regions.choose(*args, [], 144, False, trace=trace)
+                self.assertEqual(trace[0]["reason"], reason)
+                self.assertEqual(api.call_count, int(reason == "visible_feedback"))
+                if api.called:
+                    self.assertEqual(action, trace[0]["default"])
+                    self.assertNotIn("secret", str(api.call_args.args[-1]))
+                    self.assertNotIn("hidden", str(api.call_args.args[-1]))
+                self.assertEqual(action, regions.choose(*args, [], 144, True))
+                if api.called:
+                    disabled = dict(args[1], model_limit=0, model=None)
+                    local_trace = []
+                    self.assertEqual(
+                        action,
+                        regions.choose(None, disabled, cuts, args[3], [], 144, False, trace=local_trace),
+                    )
+                    self.assertEqual(local_trace[0]["reason"], "model_budget")
+                    api.assert_called_once()
+
+    def test_retested_recipe_must_earn_early_submission(self):
+        from kernelagent.agent import regions
+
+        target = dict(route="tile", rows=2, warps=1)
+        hint = dict(priority="prefer", config=target)
+        plan = dict(
+            version=11,
+            agent="local",
+            shared="public",
+            limit=3,
+            model_limit=0,
+            expected_calls=1000000,
+            pilot_ms=0.1,
+            timing=dict(rounds=3),
+        )
+        cuts = dict(
+            r=dict(fact=dict(tiles=[2], block=512), program=dict(anchor=0), routes=["triton"], weighted=None)
+        )
+        for outcome in ("performance_regression", "confirmed_improvement"):
+            entry = dict(outcome=outcome, passed=True, baseline_ms=0.1, candidate_ms=0.05, speedup=2)
+            trial = dict(action=dict(target, id="r"), candidate="a", gpu_ms=100, entry=entry, local=entry)
+            result = regions.choose(
+                None, plan, cuts, [trial], [], 144, True, memory=dict(matches={"r": [hint]})
+            )
+            self.assertEqual(result is None, outcome == "confirmed_improvement")
