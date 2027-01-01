@@ -986,7 +986,8 @@ class SharedMeasurementTests(unittest.TestCase):
         from kernelagent.agent.experience import attribution
 
         def arm(key, context=1):
-            return dict(trace=[dict(key=key, context=context, decision=[dict(policy="memory")])])
+            return dict(keys=[key] if key else [], trace=[dict(key=key, context=context, executed=key,
+                        decision=[dict(policy="memory", effective=key, proposed=None)])])
 
         for hits, exposed, guided, verified, expected in (
             ([], False, arm("y"), {"combined":"y"}, (0,0,0)),
@@ -995,10 +996,34 @@ class SharedMeasurementTests(unittest.TestCase):
             ([1], True, arm("y",2), {"memory":"y"}, (1,0,0)),
             ([1], False, arm("y"), {}, (0,1,0)),
             ([1], False, arm("y"), {"memory":"y"}, (0,1,1)),
+            ([1], False, arm(None), {}, (0,0,0)),
+            ([1], False, dict(arm("y"),keys=[]), {"memory":"y"}, (0,0,0)),
+            ([1], False, arm("y"), {"memory":"y","local":"y"}, (0,1,0)),
         ):
             credit = attribution(hits, exposed, dict(local=arm("x"), memory=guided), 1, verified)
             self.assertEqual(tuple(credit[k] for k in ("memory_exposed", "memory_affected_decision",
                                                        "memory_increment_verified")), expected)
+
+    def test_matched_model_credit_requires_an_adopted_departure(self):
+        from benchmarks.matched import contrast
+
+        def arm(action, proposal=None):
+            key = None if action == "stop" else action
+            decision = dict(policy="local", proposed=proposal, effective="x")
+            return dict(keys=[key] if key else [],
+                        trace=[dict(context="prefix", executed=action, key=key, decision=[decision])])
+
+        control = dict(primary="x", deployed=True, delivery_ms=20)
+        for action, proposal, changed in (("x", "x", False), ("x", None, False), ("y", "y", True)):
+            paths = dict(left=arm("x"), right=arm(action, proposal))
+            rows = dict(left=dict(control, deployed=False), right=dict(control, primary=action))
+            result = contrast(paths, rows, "left", "right")
+            self.assertEqual(result["incremental"], changed)
+        stop = contrast(dict(left=arm("x"), right=arm("stop","stop")),
+                        dict(left=control, right=dict(control, deployed=False, delivery_ms=None)), "left", "right")
+        self.assertTrue(stop["missed"] and stop["change"]["stopped"])
+        self.assertIsNone(stop["extra_ms"])
+        self.assertFalse(stop["incremental"])
 
     def test_group_credit_and_complete_cost(self):
         from benchmarks.counterfactual import contributions, delivery
@@ -1096,10 +1121,9 @@ class SharedMeasurementTests(unittest.TestCase):
         self.assertEqual(confirmation.adjudicate([dict(repeat, interrupted=True), repeat], []),
                          (None, "interrupted_measurement"))
         self.assertEqual(confirmation.adjudicate([repeat]*2, [measurement(1),measurement(3)]), (None,"baseline_drift"))
-        with self.assertRaises(ValueError):
-            confirmation.adjudicate([repeat]*3, [])
-        with self.assertRaisesRegex(ValueError, "order"):
-            confirmation.adjudicate([dict(repeat, repeat=0)]*2, [])
+        for indices in ((0,), (0,1,2), (0,0), (1,0)):
+            with self.subTest(indices=indices), self.assertRaises(ValueError):
+                confirmation.adjudicate([dict(repeat, repeat=i) for i in indices], [])
 
     def test_compiled_wrapper_matches_all_and_only_its_launches(self):
         from kernelagent.runtime.dispatch import validate
@@ -1134,12 +1158,26 @@ class SharedMeasurementTests(unittest.TestCase):
             bad["work" if field == "name" else "launches"][1][field] = change
             self.assertTrue(validate([bad], [], True, exact=True, expected=expected))
 
+    def test_non_submittable_entry_never_prunes_an_alternative(self):
+        from kernelagent.benchmarking.costs import marginal
+
+        plan = dict(limit=3, model_limit=2, expected_calls=1000000, version=12)
+        entry = dict(passed=True, outcome="confirmed_improvement", baseline_ms=.08, candidate_ms=.01, speedup=8)
+        for local, qualified in ((dict(entry, outcome="no_material_gain"), False),
+                                 (dict(entry, eligible=False), False), (entry, True)):
+            for sunk in (0, 1e9):
+                t = dict(entry=entry, local=local, candidate="fast", gpu_ms=sunk)
+                result = marginal(plan, [t], dict(model_ms=sunk, model_calls=0), 144)
+                self.assertEqual(result["upper_ms"], 80000)
+                self.assertEqual(result["best"], "fast" if qualified else None)
+                self.assertEqual(result["submit"], qualified)
+
     def test_next_cost_is_incremental_and_requests_have_a_hard_cap(self):
         from kernelagent.agent import regions
         from kernelagent.runtime import trials
 
         plan = dict(
-            version=11,
+            version=12,
             agent="adaptive",
             limit=3,
             model_limit=1,
@@ -1236,3 +1274,10 @@ class SharedMeasurementTests(unittest.TestCase):
                 None, plan, cuts, [trial], [], 144, True, memory=dict(matches={"r": [hint]})
             )
             self.assertEqual(result is None, outcome == "confirmed_improvement")
+        # One apparently stable Visible path still leaves room to test a cheap alternative.
+        adaptive = dict(plan, version=12, agent="adaptive")
+        trace = []
+        alternative = regions.choose(None, adaptive, cuts, [trial], [], 144, True, trace=trace)
+        self.assertEqual(trace[0]["reason"], "test_alternative_before_submission")
+        other = dict(trial, candidate="b", action=alternative)
+        self.assertIsNone(regions.choose(None, adaptive, cuts, [trial, other], [], 72, True))

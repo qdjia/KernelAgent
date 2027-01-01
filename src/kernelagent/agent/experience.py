@@ -65,7 +65,7 @@ def observations(root, result):
                      if "confirmation" in result else min(s["score"] for s in trial["entry"].values()))
         recipe = {}
         if plan["version"] >= 11:
-            recipe = dict(version=11, delivery_ms=result["economics"]["delivery_ms"],
+            recipe = dict(version=plan["version"], delivery_ms=result["economics"]["delivery_ms"],
                           evidence=fingerprint(result.get("confirmation")), reason=result["reason"])
         yield dict(**recipe, source=source, candidate=trial["id"], signature=signature(plan,cuts[action["id"]]),
                    config={k:v for k,v in action.items() if k != "id"}, horizon=plan["expected_calls"],
@@ -171,18 +171,45 @@ def lookup(path, plan, cuts):
     return dict(status="ok", matches=matches, ms=(perf_counter()-start)*1000)
 
 
+def divergence(control, treatment):
+    """Only the first difference on a shared Visible history is a matched intervention."""
+    for plain, guided in zip(control["trace"], treatment["trace"]):
+        if not plain["context"] or plain["context"] != guided["context"]:
+            break
+        key = guided["key"]
+        if plain["key"] == key:
+            continue
+        if not guided["decision"] or "executed" not in guided or "executed" not in plain:
+            break
+        if key and key not in treatment["keys"]:
+            break
+        d = guided["decision"][0]
+        action = guided["executed"]
+        if key and not action:
+            break
+        if d["policy"] == "memory" and action == d["effective"]:
+            source = "memory"
+        elif (d["proposed"] and d["proposed"] == action and action != d["effective"]
+              and d["effective"] == plain["executed"]):
+            source = "model"
+        else:
+            break
+        return dict(context=guided["context"], source=source, default=plain["executed"],
+                    proposed=d["proposed"], adopted=action, key=key, stopped=key is None,
+                    reordered=bool(key and key in control["keys"]))
+
+
+def incremental(change, winner, control):
+    return bool(change and change["key"] and not change["reordered"]
+                and winner == change["key"] and not control)
+
+
 def attribution(matches, exposed, policies, exclusive, verified):
-    """Only a deterministic, matched default change can isolate advice from sampling."""
-    affected = set()
-    if matches:
-        for plain, guided in zip(policies["local"]["trace"], policies["memory"]["trace"]):
-            if plain["context"] != guided["context"]:
-                break
-            if plain["key"] != guided["key"]:
-                if guided["decision"] and guided["decision"][0]["policy"] == "memory":
-                    affected.add(guided["key"])
-                break
+    """Memory relative to Local. A stop or a reordered delivery is never a new implementation."""
+    change = divergence(policies["local"], policies["memory"]) if matches else None
+    if change and change["source"] != "memory":
+        change = None
     return dict(memory_retrieved=int(bool(matches)), memory_exposed=int(bool(matches and exposed)),
-                memory_affected_decision=int(bool(affected)),
-                memory_increment_verified=int(bool(exclusive and verified.get("memory") in affected
-                                                   and not verified.get("local"))))
+                memory_affected_decision=int(bool(change and change["key"])),
+                memory_increment_verified=int(exclusive and incremental(
+                    change, verified.get("memory"), verified.get("local"))))

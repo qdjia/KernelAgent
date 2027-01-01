@@ -208,19 +208,24 @@ def scores(data):
         calls = p["calls"]
         first = [c for c in calls if c["turn"] > 0]
         accepted = {abs(c["turn"]) for c in calls if c["status"] == "validated"}
-        proposed = {
-            s["key"] for s in p["trace"] if s["key"] and s["decision"][0]["proposed"] == s["executed"]
-        }
+        proposed = set()
+        changed = set()
+        for step in p["trace"]:
+            if not step["key"]:
+                continue
+            decision = step["decision"][0]
+            if step["executed"] == decision["proposed"]:
+                if step["executed"] != decision["effective"]:
+                    changed.add(step["key"])
+                if "controller" not in decision:  # v10/11 counted agreement with the default.
+                    proposed.add(step["key"])
         won = choice["reason"] == "passed"
         rows[arm] = dict(
             primary=key,
             reason=choice["reason"],
             deployed=won,
-            model_authored=won and key in proposed,
-            changed=sum(
-                s["key"] in proposed and s["executed"] != s["decision"][0]["effective"]
-                for s in p["trace"]
-            ),
+            model_authored=won and (key in changed or key in proposed),
+            changed=len(changed),
             original=len(first),
             legal=sum(c["status"] == "validated" for c in first),
             corrected=len(accepted),

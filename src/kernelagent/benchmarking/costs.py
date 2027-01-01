@@ -170,11 +170,14 @@ PRIOR = dict(visible=2248, selection=1883, confirm=2 * 5260, final=3319, rebuild
 def marginal(plan, history, model, pairs):
     """Bound future savings only. A spent second cannot change the cost of another trial."""
     entries = [t for t in history if "baseline_ms" in t.get("entry", {}) and t["entry"]["passed"]]
-    best = min(entries, key=lambda t: t["entry"]["candidate_ms"], default=None)
+    # v11 journals used every correct Visible entry, even if its cut failed screening.
+    legacy = plan.get("version") == 11
+    eligible = [t for t in entries if screenable(t)]
+    best = min(entries if legacy else eligible, key=lambda t: t["entry"]["candidate_ms"], default=None)
     base = median(t["entry"]["baseline_ms"] for t in entries) if entries else plan["pilot_ms"]
     current = min(base, best["entry"]["candidate_ms"]) if best else base
     # Confirmation is a common future cost if we can already submit an entry.
-    viable = any(screenable(t) for t in entries)
+    viable = bool(eligible)
     downstream = sum(PRIOR[k] for k in ("confirm", "final", "rebuild"))
     next_ms = PRIOR["visible"] + PRIOR["selection"] + (0 if viable else downstream)
     return dict(
@@ -189,10 +192,16 @@ def marginal(plan, history, model, pairs):
         pairs=pairs,
         requests=plan["model_limit"] - model["model_calls"],
         horizon=plan["expected_calls"],
-        upper_ms=current * plan["expected_calls"],
+        # Even a promising Visible result can fail Selection. Never count it as deployed.
+        upper_ms=(current if legacy else base) * plan["expected_calls"],
         next_ms=next_ms,
         planner_ms=PRIOR["planner"],
     )
+
+
+def exploration_estimate(budget, version):
+    # A planning heuristic, not a lower bound. Selection and delivery are contingent.
+    return PRIOR["visible"] if version >= 12 else budget["next_ms"]
 
 
 MINIMUM_GAIN = 0.02
@@ -205,6 +214,11 @@ def signal(outcome, stats):
 
 
 def screenable(trial):
-    return all(
-        trial.get(k, {}).get("passed") and signal(trial[k]["outcome"], trial[k]) for k in ("local", "entry")
-    )
+    for scope in ("local", "entry"):
+        row = trial.get(scope, {})
+        if not row.get("passed"):
+            return False
+        # Current observations already include the retry-aware confirmation screen.
+        if not (row["eligible"] if "eligible" in row else signal(row["outcome"], row)):
+            return False
+    return True

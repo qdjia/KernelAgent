@@ -63,7 +63,7 @@ def round_robin(path, state, protocol, records, *, decide=None):
                 continue
             history = [public["observation"]]
             for key, step in zip(p["keys"][1:], p["trace"], strict=True):
-                history.append(cf.observation(step["executed"], key, trials[key]["visible"]))
+                history.append(cf.observation(step["executed"], key, trials[key]["visible"], protocol["version"]))
             policy = dict(
                 agent=mode,
                 shared=fingerprint(public),
@@ -75,7 +75,7 @@ def round_robin(path, state, protocol, records, *, decide=None):
                 model=protocol["planner"]["id"],
             )
             if protocol["version"] >= 11:
-                policy.update(model_limit=protocol["model_limit"] if mode=="adaptive" else 0,
+                policy.update(model_limit=protocol["model_limit"] if mode=="adaptive" and arm != "adaptive_local" else 0,
                               pilot_ms=state["plan"]["frozen"]["pilot"]["center_ms"])
             folder = path / arm
             if live:
@@ -564,9 +564,16 @@ def samples(task, assets):
                     hooks.enter_context(
                         projection.register_forward_hook(lambda mod, inputs, out: args.append(out.flatten(0, 1)))
                     )
-                hooks.enter_context(
-                    layer.mlp.down_proj.register_forward_pre_hook(lambda mod, inputs: outputs.append(inputs[0]))
-                )
+                if origin["site"] == "mlp_tail":
+                    def projected(mod, inputs, out):
+                        args.append(mod.weight)
+                        outputs.append(out)
+
+                    hooks.enter_context(layer.mlp.down_proj.register_forward_hook(projected))
+                else:
+                    hooks.enter_context(
+                        layer.mlp.down_proj.register_forward_pre_hook(lambda mod, inputs: outputs.append(inputs[0]))
+                    )
             model(**x, logits_to_keep=1, use_cache=True)
         torch.testing.assert_close(adapter(*args), outputs[0].flatten(0, 1), atol=0, rtol=0)
         captured.append(tuple(args))

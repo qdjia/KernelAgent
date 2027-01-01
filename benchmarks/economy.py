@@ -44,7 +44,7 @@ def duels(path, state, keys):
     return report
 
 
-def development(root, assets):
+def development(root=None, assets=None):
     # Recompute the published releases before using any recipe or comparator.
     with TemporaryDirectory(prefix="ka-j-") as tmp:
         old = Path(tmp)
@@ -54,6 +54,8 @@ def development(root, assets):
             results = cf.study(old)["transfer"]
         path = old / "transfer"
         recipe = read_checkpoint(path / "snapshot.json")
+        if root is None:
+            return recipe, read_checkpoint(old / "prenorm/plan.json")
         keys = {r["primary"] for r in results.values() if r["deployed"]}
         plan = read_checkpoint(path / "plan.json")
         spec = cf.parse(plan["source"], normalize=True)[0]
@@ -126,6 +128,19 @@ def rotate_query(query, cosine, rotated, sine):
     )
 
 
+def transfer_task(base):
+    origin = dict(
+        base["origin"],
+        layer=9,
+        prompts=[
+            "How can a gardener use rainfall records to plan irrigation during a dry summer? Explain with an example.",
+            "A team is mapping the seabed from a small research vessel. " * 5,
+            "Describe the process of recycling glass bottles into new containers in four steps.",
+        ],
+    )
+    return dict(base, origin=origin)
+
+
 def evaluate(root, protocol=None, assets=None):
     live = bool(assets)
     recipes = development(root / "history", assets)
@@ -137,62 +152,75 @@ def evaluate(root, protocol=None, assets=None):
     for name in [*expected["tasks"], "transfer"]:
         path = root / name
         if name == "transfer":
-            base = expected["tasks"]["prenorm"]
-            origin = dict(
-                base["origin"],
-                layer=9,
-                prompts=[
-                    "How can a gardener use rainfall records to plan irrigation during a dry summer? Explain with an example.",
-                    "A team is mapping the seabed from a small research vessel. " * 5,
-                    "Describe the process of recycling glass bottles into new containers in four steps.",
-                ],
-            )
-            expected = dict(expected, tasks={name: dict(base, origin=origin)})
+            expected = dict(expected, tasks={name: transfer_task(expected["tasks"]["prenorm"])})
             cf.seal(path / "protocol.json", expected, live)
         task = expected["tasks"][name]
         state = cf.prepare(path, task, expected, assets, capture=synthesis.samples)
-        data = synthesis.round_robin(path, state, expected, recipes, decide=study.decide)
-        rows = study.scores(data)
-        released = {
-            r["primary"]: fingerprint(data["deployments"][r["primary"]])
-            for r in rows.values()
-            if r["deployed"]
-        }
-        cf.seal(path / "releases.json", released, live)
-        direct = duels(path, state, released)
-        report[name] = metrics(data, state, rows, direct, expected)
-        cf.seal(path / "metrics.json", report[name], live)
-        result = report[name]
-        print(
-            name,
-            "physical pairs",
-            result["physical_pairs"],
-            "stage ms",
-            result["measured_stage_ms"],
-            "memory",
-            result["memory"],
-            "direct",
-            direct,
-        )
-        print(
-            "policy | verdict | candidate | deployment x | first correct ms | delivery ms | payback calls | pairs | API | tokens | API ms"
-        )
-        for arm, row in rows.items():
-            print(
-                arm,
-                row["reason"],
-                row["primary"],
-                row["deployment_speedup"],
-                row["first_correct_ms"],
-                row["delivery_ms"],
-                row["full_payback"],
-                row["pairs"],
-                row["calls"],
-                row["tokens"].get("total_tokens"),
-                row["model_ms"],
-                sep=" | ",
-            )
+        report[name] = compare(path, state, expected, recipes)
+    totals(report)
     return report
+
+
+def totals(report):
+    common = [name for name, task in report.items()
+              if all(row["delivery_ms"] is not None for row in task["arms"].values())]
+    print("common cost set", common)
+    for arm in next(iter(report.values()))["arms"]:
+        rows = [task["arms"][arm] for task in report.values()]
+        valid = sum(r["delivery_ms"] is not None for r in rows)
+        paired = [report[n]["arms"][arm] for n in common]
+        print(arm, "delivered", sum(r["deployed"] for r in rows), "/", len(rows),
+              "cost available/missing", valid, len(rows)-valid,
+              "common delivery ms", sum(r["delivery_ms"] for r in paired) if paired else None,
+              "common net ms at 1M", sum(r["full_net"][-1] for r in paired) if paired else None)
+
+
+def compare(path, state, expected, recipes, *, audit=None):
+    name = path.name
+    live = bool(state["inputs"])
+    data = synthesis.round_robin(path, state, expected, recipes, decide=study.decide)
+    rows = study.scores(data)
+    released = {
+        r["primary"]: fingerprint(data["deployments"][r["primary"]])
+        for r in rows.values()
+        if r["deployed"]
+    }
+    cf.seal(path / "releases.json", released, live)
+    direct = duels(path, state, released)
+    result = metrics(data, state, rows, direct, expected)
+    cf.seal(path / "metrics.json", result, live)
+    if audit:
+        result.update(audit(path, data, state, rows, expected))
+    print(
+        name,
+        "physical pairs",
+        result["physical_pairs"],
+        "stage ms",
+        result["measured_stage_ms"],
+        "memory",
+        result["memory"],
+        "direct",
+        direct,
+    )
+    print(
+        "policy | verdict | candidate | deployment x | first correct ms | delivery ms | payback calls | pairs | API | tokens | API ms"
+    )
+    for arm, row in rows.items():
+        print(
+            arm,
+            row["reason"],
+            row["primary"],
+            row["deployment_speedup"],
+            row["first_correct_ms"],
+            row["delivery_ms"],
+            row["full_payback"],
+            row["pairs"],
+            row["calls"],
+            row["tokens"].get("total_tokens"),
+            row["model_ms"],
+            sep=" | ",
+        )
+    return result
 
 
 def metrics(data, state, rows, direct, protocol):

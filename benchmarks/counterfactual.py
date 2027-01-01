@@ -15,7 +15,7 @@ from kernelagent.agent.search import baseline_drift
 from kernelagent.benchmarking.costs import HORIZONS, delivery, net as economics, wall_sum
 from kernelagent.analysis.regions import parse
 from kernelagent.benchmarking.pair import execution_lock, fingerprint
-from kernelagent.benchmarking.confirmation import seal
+from kernelagent.benchmarking.confirmation import promising, seal
 from kernelagent.benchmarking.reliability import POLICY, calibrate, compare
 from kernelagent.evidence.portfolio import verify_manifest
 from kernelagent.optimization.regions import implementation, opportunities, splice
@@ -229,7 +229,7 @@ def observe(root, state):
     action = plan["frozen"]["initial"]
     first = identity(splice(state["text"], [(cuts[action["id"]], action)]))
     measured = trial(root, state, action, "visible")
-    public = observation(action, first, measured)
+    public = observation(action, first, measured, plan["version"])
     menu = regions.options(regions.legal(cuts, [public], True), cuts, [public])
     shared = dict(
         observation=public,
@@ -245,11 +245,13 @@ def observe(root, state):
     return measured, shared
 
 
-def observation(action, first, measured):
+def observation(action, first, measured, version=6):
     public = dict(action=action, candidate=first, gpu_ms=sum(r["gpu_ms"] for r in measured["rows"].values()))
     for phase, row in measured["rows"].items():
         a = row["attempts"][0]
         fact = discovery.evidence(a, 6)
+        if version >= 12:
+            fact["eligible"] = promising(row)
         fact.update(outcome=row["outcome"], attempts=len(row["attempts"]))
         if "stats" in a:
             fact.update(
@@ -734,6 +736,9 @@ def study(root, *, publish=None):
 
 def replay(root):
     protocol = read_checkpoint(root / "protocol.json")
+    if protocol["version"] == 12:
+        from benchmarks.matched import evaluate
+        return evaluate(root, protocol)
     if protocol["version"] == 11:
         from benchmarks.economy import evaluate
         return evaluate(root, protocol)

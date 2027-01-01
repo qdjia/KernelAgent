@@ -27,25 +27,26 @@ flowchart LR
 
 ```powershell
 # 在仓库根目录，无需 GPU、模型权重或 API。保留 portfolio 下的历史依赖包。
+uv run --locked --isolated python -m benchmarks.counterfactual portfolio/matched.zip
 uv run --locked --isolated python -m benchmarks.counterfactual portfolio/economy.zip
 uv run --locked --isolated python -m benchmarks.counterfactual portfolio/confirmation.zip
 uv run --locked --isolated python -m benchmarks.counterfactual portfolio/verified.zip
 
 # 已配置 CUDA 和编译依赖的环境。换成自己的可信单文件即可，重复同一命令可续跑。
 $src = 'examples/source/gated_projection.py'
-uv run --no-sync kernelagent optimize discover $src --run results/local11 --agent neighbor --expected-calls 1000000 --max-candidates 3 --pair-budget 258
-uv run --no-sync kernelagent optimize verify results/local11
+uv run --no-sync kernelagent optimize discover $src --run results/local12 --agent adaptive --max-model-calls 0 --expected-calls 1000000 --max-candidates 3 --pair-budget 258
+uv run --no-sync kernelagent optimize verify results/local12
 
 # 可选，三候选预算内最多两次模型请求，包含修正，只发送 Visible 信息和合法操作
-uv run --no-sync --env-file .env kernelagent optimize discover $src --run results/agent11 --agent adaptive --expected-calls 1000000 --max-model-calls 2
-uv run --no-sync kernelagent optimize verify results/agent11
+uv run --no-sync --env-file .env kernelagent optimize discover $src --run results/agent12 --agent adaptive --expected-calls 1000000 --max-model-calls 2
+uv run --no-sync kernelagent optimize verify results/agent12
 ```
 
-在运行目录查看 `region.json` 的 `decisions`、`trials`、`reason` 和 `economics`。只有 `recommended=true` 时才在根目录发布 `experiment.py` 和 `experiment.diff`。复制前者可导出实现，保留相同的 PyTorch、Triton、设备和输入契约。对可重新生成输入的可信推荐运行 `uv run --no-sync kernelagent optimize rebuild results/agent11`。候选子目录仅供审查。
+在运行目录查看 `region.json` 的 `decisions`、`trials`、`reason` 和 `economics`。只有 `recommended=true` 时才在根目录发布 `experiment.py` 和 `experiment.diff`。复制前者可导出实现，保留相同的 PyTorch、Triton、设备和输入契约。对可重新生成输入的可信推荐运行 `uv run --no-sync kernelagent optimize rebuild results/agent12`。候选子目录仅供审查。
 
 **验证执行**　用 Kineto 将标记范围内同线程的 CUDA 启动按 correlation ID 连到设备活动。Triton 核对调用次数、源码与编译身份、符号、grid、线程块和 warp 配置。Inductor 检查编译图数和 FX 调用范围，允许一次图执行包含多个 Kernel。空记录或关联缺失只复核一次。长进程中曾观察到追踪开头的几次启动没有设备记录，因此在标记外先发出 8 次小操作。它们不参与执行确认或 CUDA Events 计时。归档保留关联凭据，不能从中重建整条原始时间线。
 
-新任务采用 v11，旧归档按原协议复算。零时长活动无效，完整替换核对全部启动，部分替换允许入口的其他辅助计算。程序从冻结的输入端口、设备编号、生成符号和调度参数推导各场景的启动形状，部署与重建分别核对。Inductor 在追踪前和追踪中交叉核对实际调用包装器的 FX 缓存键与生成符号。无法观测的外部库路径不计为已确认。旧记录没有设备编号时，固定对照只能交叉核对独立局部追踪。这些检查用于发现证据矛盾，无法鉴定采集机器的真实性。
+新任务采用 v12，旧归档按原协议复算。零时长活动无效，完整替换核对全部启动，部分替换允许入口的其他辅助计算。程序从冻结的输入端口、设备编号、生成符号和调度参数推导各场景的启动形状，部署与重建分别核对。Inductor 在追踪前和追踪中交叉核对实际调用包装器的 FX 缓存键与生成符号。无法观测的外部库路径不计为已确认。旧记录没有设备编号时，固定对照只能交叉核对独立局部追踪。这些检查用于发现证据矛盾，无法鉴定采集机器的真实性。
 
 **判断收益**　探索阶段的局部波动不直接否决后续候选。只有执行和数值通过、Visible 和 Selection 局部与完整入口点估计均超过 2% 才能入围。按较弱场景的入口点估计选定一个实现，连同输入、代码和预算封存。只重测这一个，结果不回流给模型。确认沿用这两个场景的张量，独立性来自新的进程和样本。Final 另留一组数据，只用于最终验证。
 
@@ -55,9 +56,38 @@ uv run --no-sync kernelagent optimize verify results/agent11
 
 `neighbor` 不调用模型，优先测试已测有效配置附近的行数、块和 warp 数。若入口回退，尝试不同执行路径。`adaptive` 可请求模型，`--max-model-calls 0` 禁用请求。候选、配对和请求是硬上限。开始新候选前按最坏情况保留局部、完整入口、Selection 和两轮确认的配对额度。默认摘要显示决策及证据路径，`--full` 查看完整记录。
 
-- **启动**　用 Visible 校准延迟乘以预计调用数，作为能省下的时间上限。若连新增实验与必要交付成本都无法覆盖，保留原实现。历史对照模式 selection 和 feedback 保留显式请求行为。
-- **继续**　用当前较快入口估计剩余节省上限。已有可送审方案时，下一次比较只估算新增实验成本。模型等待单列，已花费时间不再影响边际判断。估计来自 v10 同机小样本中位数，含编译、追踪和测量。Token 独立计数。研究对照强制共用首个候选，Early 在此停止，其他组仅可见本组历史。
+- **启动**　以原实现的 Visible 延迟乘预计调用次数，估算在原延迟不变且候选耗时为零时最多能节省的时间。v12 仅将它与下一次 Visible 实验的同机历史中位数（2,248 ms）比较。这个预算启发式不能证明一定亏损。selection 和 feedback 保留显式请求行为。
+- **继续**　局部与完整入口都通过初筛才计入暂定最快实现，仍不能抵扣上述上限。单条稳定结果旁还有可试配置时，先试一个不同的本地配置；已有多个入围选项且其中一个稳定，或历史方案本次重新入围时，可提前送审。数值失败、候选冲突等有选择的情况才考虑请求模型。下一条路径的估计包含 Visible、Selection，尚无可送审路径时再计确认、Final 与重建。模型等待另计。已花费时间只影响总账。估计取自 v10 同机小样本，不能替代实测。
 - **部署**　新进程确认、Final 与独立重建有否决权。已完成搜索后按部署启动和稳态差额决定是否替换。完整投资回本量 `full_payback` 另计已发生的搜索、API、确认、Final 和重建。中断丢失的墙钟保持未知。
+
+### 模型改变了哪些决策
+
+[匹配对照与原始样本](portfolio/matched.zip)使用 RTX 4060 Laptop 的 SmolLM2 真实 Prefill 输入。先冻结六项任务和来自 [v10](portfolio/confirmation.zip) 的一份已交付配置。每组最多三个候选、258 对，模型策略每任务最多两次请求含纠错。各策略共享首个测量，之后只读自身历史，每轮先封存动作再合并执行。Adaptive-Local 和 Adaptive-Model 共用控制器，只有后者可采用模型建议。Combined 有独立抽样，仅描述整体效果。
+
+| 策略 | 交付 | 逻辑配对 | 完整成本（秒） | 百万次净节省（秒） |
+|---|---:|---:|---:|---:|
+| Early | 0/6 | 111 | 22.13 | −22.13 |
+| Local | 2/6 | 362 | 76.99 | 31.06 |
+| Grid | 2/6 | 353 | 75.88 | 32.17 |
+| Neighbor | 2/6 | 362 | 75.67 | 46.21 |
+| Memory | 2/6 | 326 | 73.03 | 35.02 |
+| Adaptive-Local | 2/6 | 326 | 72.41 | 53.50 |
+| Adaptive-Model | 2/6 | 272 | 89.11 | 30.04 |
+| Combined | 2/6 | 290 | 77.55 | 48.36 |
+
+每项按 100 万次调用取两个场景中较低的节省，扣除准备、搜索、API、确认、部署与重建，失败任务只扣成本。八组共同完整 6/6，缺失 0。跨组复用测量，逻辑成本不相加。相同 GPU 预算不等于相同墙钟预算。
+
+- Qwen4-35B-A3B 在 Adaptive-Model 请求 10 次，6 次改变执行，涉及 5 个任务，新增独立交付 0。与 Adaptive-Local 相比净节省减少 23.46 秒。两组均交付 PreNorm 和残差归一化。PreNorm 模型选择 Inductor 后遇到重编译，实际交付来自后续本地回退。候选间 12 组换序直测均无明确胜者。
+- 第 17 层 PreNorm 同任务复用相对 Local 提前测试了同一胜者，132 → 96 对，节省 3.80 秒。跨层 0/3。第 9 层有一个元素跨过 FP16 舍入边界，第 6、13 层缺少足够的分派证据。陌生的第 11 层 MLP 尾段也缺少分派证据。无法据此判断这些候选的真实速度。
+- 查看 `round-*.json` 的共同历史指纹与执行动作、`choices.json` 的冻结选择及 `metrics.json` 的明细。离线命令从相同前缀的首次分歧重建归因。仅同意默认动作、回退和停止不算新增实现。模型是否收到经验另计。
+
+有模型资产和 API 授权时可重新采集，最多 24 次请求。中断后重复同一命令，保留运行目录。已落盘请求可复用，请求发出但响应尚未持久化时无法保证只计费一次。已生成的 ZIP 不覆盖。
+
+```powershell
+uv run --no-sync --env-file .env python -m benchmarks.matched results/k-new12 --assets results/model-assets --live --publish results/k-new12.zip
+```
+
+### 历史实测 · v11 七组对照
 
 [七组实测](portfolio/economy.zip)使用第 17 层 PreNorm、SwiGLU 回归及两个新增入口，另行冻结第 9 层 PreNorm 迁移。每组每任务最多 3 候选、258 对，按每场景 100 万次调用评估部署。SmolLM2-135M-Instruct 权重版本 `c134cb42e51e0d1f29041149173377c623c99b25`。前向捕获 Prefill，适配输出与 [Transformers 4.57.6 Llama](https://github.com/huggingface/transformers/blob/v4.57.6/src/transformers/models/llama/modeling_llama.py)（Apache-2.0）逐元素核对。残差归一化只返回归一化结果，不包含后续残差消费者。RoPE 只测一个真实查询头的乘加，旋转与布局准备在计时外。
 

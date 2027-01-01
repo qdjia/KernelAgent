@@ -10,6 +10,35 @@ from kernelagent.evidence.portfolio import verify_evidence
 
 
 class PortfolioTests(unittest.TestCase):
+    def test_matched_archive_keeps_the_control_and_prior_snapshot_independent(self):
+        from contextlib import redirect_stdout
+        from zipfile import ZipFile
+        from benchmarks import counterfactual as cf
+        from kernelagent.runtime.trials import cached, read_checkpoint
+        from kernelagent.benchmarking.pair import fingerprint
+
+        with tempfile.TemporaryDirectory(prefix="ka-") as tmp, ZipFile("portfolio/matched.zip") as archive:
+            root = Path(tmp)
+            archive.extractall(root)
+            with redirect_stdout(None):
+                report = cf.study(root)
+            groups = read_checkpoint(root / "protocol.json")["groups"]
+            self.assertTrue(set(groups["reuse"]).isdisjoint(groups["transfer"]))
+            self.assertTrue(all(task["arms"]["adaptive_local"]["calls"] == 0 for task in report.values()))
+            reuse = report["prenorm"]["contrasts"]["memory"]
+            self.assertGreater(reuse["saved_same_ms"], 0)
+            self.assertFalse(reuse["incremental"])
+            self.assertTrue(reuse["change"]["reordered"])
+            self.assertFalse(report["prenorm"]["contrasts"]["agent"]["change"]["frozen"])
+            path = root / "recipes.json"
+            records = read_checkpoint(path)
+            future = read_checkpoint(root / "prenorm/releases.json")
+            records[fingerprint(future)] = future
+            path.unlink()
+            cached(path, fingerprint(records), lambda: records)
+            with self.assertRaisesRegex(ValueError, "recipes.json"):
+                cf.replay(root)
+
     def test_formal_study_requires_declared_arms_and_frozen_development(self):
         from benchmarks import adaptive, transfer
         from kernelagent.runtime.trials import cached, read_checkpoint

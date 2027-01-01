@@ -26,7 +26,7 @@ SCENES = ("visible", "selection", "final")
 
 
 def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
-        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=11, model_limit=None):
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=12, model_limit=None):
     begin = perf_counter()
     import torch
 
@@ -186,6 +186,8 @@ def launch_contract(plan, spec, cut, action, cases):
 
 def evidence(result, version):
     public = {k:result[k] for k in ("outcome", "gpu_ms", "pairs")}
+    if version >= 12:
+        public["eligible"] = confirmation.promising(result)
     check = result["check"]
     public.update({k:check[k] for k in ("passed", "kind", "max_abs_error") if k in check})
     if "execution" in check:
@@ -249,7 +251,10 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
     if economic:
         plan["pilot_ms"] = pilot["center_ms"]
         startup = costs.marginal(plan, [], call_metrics([]), remaining-reserve)
-        viable = startup["upper_ms"] > startup["next_ms"]
+        estimate = costs.exploration_estimate(startup, plan["version"])
+        viable = startup["upper_ms"] > estimate
+        if plan["version"] >= 12:
+            startup["exploration_estimate_ms"] = estimate
     trace = [] if plan["version"] >= 5 else None
     calls, history, trials = [], [], []
     boundaries, drift, patches = {}, {}, {}
@@ -333,7 +338,7 @@ def search(root, plan, profile, spec, live=None, memory=None, *, begin=None):
             stop = "agent_stop" if action else "no_more_routes"
             if trace and trace[-1]["reason"] in ("visible_entry_passed", "cannot_validate_entry",
                                                 "remaining_savings_below_spend", "no_marginal_headroom",
-                                                "submit_retested_recipe", "submit_stable_entry"):
+                                                "submit_retested_recipe", "submit_stable_entry", "submit_screened_alternatives"):
                 stop = trace[-1]["reason"]
             if hints and hints.get("early_stop"):
                 stop = "retested_entry_passed"
@@ -469,7 +474,7 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
             or (plan["version"] >= 4 and type(plan.get("memory")) is not bool)
             or (plan["version"] < 4 and "memory" in plan)
             or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
@@ -571,7 +576,8 @@ def brief(root, result):
     summary.update(
         selected=key,
         startup={
-            k: result["startup"][k] for k in ("horizon", "upper_ms", "next_ms", "worthwhile", "affordable")
+            k: result["startup"][k] for k in ("horizon", "upper_ms", "exploration_estimate_ms",
+                                              "next_ms", "worthwhile", "affordable") if k in result["startup"]
         },
         costs={
             k: result["costs"][k] for k in ("model_calls", "model_ms", "tokens", "model_durations_unknown")
