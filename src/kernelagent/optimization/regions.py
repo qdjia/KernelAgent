@@ -3,7 +3,8 @@ import ast
 import math
 import re
 
-from kernelagent.analysis import graph, regions
+from kernelagent.analysis import graph, regions, semantics
+from kernelagent.benchmarking.reliability import POLICY
 from kernelagent.optimization import fusion, reduction
 from kernelagent.optimization.native import native_candidate
 from kernelagent.runtime.inductor import direct_unavailable, unavailable
@@ -29,9 +30,14 @@ def weighted(code, program):
 
 def opportunities(plan, profile):
     spec, body, text, origins = regions.parse(plan["source"], plan["entry"], normalize=True)
-    graph.analyze(profile, dict(name="visible", args=plan["inputs"]["visible"]), [], text.splitlines())
+    analysis = graph.analyze(profile, dict(name="visible", args=plan["inputs"]["visible"]), [], text.splitlines())
+    semantic = plan.get("version", 0) >= 13
     programs = {}
-    rows = regions.analyze(spec, body, profile, programs=programs)
+    rows = regions.analyze(spec, body, profile, programs=programs, semantic=semantic)
+    if semantic:
+        nodes = {n["id"]: n for n in profile["graph"]["nodes"]}
+        for row in rows:
+            row["semantics"] = semantics.describe(row, nodes, profile["graph"]["values"], analysis["values"])
     facts = iter(regions.ranked(rows, profile))
     env = plan["environment"]
     choices = {}
@@ -60,9 +66,8 @@ def opportunities(plan, profile):
         extra = weighted(routes["native"], program) if native else None
         # A proxy for work replaceable by one launch, not a predicted speedup.
         launches = row["kernels"]
-        priority = row["activity_us"] * (1 - .5 / max(1, launches))
         key = row["id"] = fact["id"]
-        fact.update(source_lines=row["source_lines"], kernels=launches, priority=priority,
+        fact.update(source_lines=row["source_lines"], kernels=launches,
                     elements=math.prod(fact["output"]["shape"]), routes=list(routes),
                     expression=code, can_fold_weight=bool(extra))
         if plan.get("version", 0) >= 7:
@@ -70,8 +75,18 @@ def opportunities(plan, profile):
             if "triton" in routes and "anchor" in program:
                 fact.update(tiles=reduction.tile_sizes(program), axis=program["axis"], roles=program["scopes"],
                             block=program["visible"]["block"])
+        if semantic:
+            fact.update(semantics.hypothesis(row, fact, 12 * plan["timing"]["rounds"] * (1 + POLICY["repeats"])))
+        else:
+            fact["priority"] = row["activity_us"] * (1 - .5 / max(1, launches))
         choices[key] = dict(row=row, fact=fact, routes=routes, program=program, prefix=prefix, weighted=extra)
     order = sorted(choices, key=lambda k: (-choices[k]["fact"]["priority"], k))
+    if semantic:
+        for rank, key in enumerate(order, 1):
+            cut = choices[key]
+            cut["row"].update(rank=rank, priority=cut["fact"]["priority"])
+            if rank > 3:
+                cut["row"]["skip"] = "outside top three by observed activity, traffic and reduction risk"
     return rows, {k: choices[k] for k in order[:3]}, text
 
 

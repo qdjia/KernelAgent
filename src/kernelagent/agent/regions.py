@@ -283,6 +283,10 @@ def transforms(action, cut):
     return [layout, dict(warps=action.get("warps", 4))]
 
 
+def citation(history, key):
+    return next((i for i in range(len(history), 0, -1) if history[i-1]["action"]["id"] == key), len(history))
+
+
 def synthesis(value, menu, history, cuts, *, guided=False):
     """Resolve an ordered transform against graph-derived legal schedules, never code."""
     if not isinstance(value, dict):
@@ -307,7 +311,7 @@ def synthesis(value, menu, history, cuts, *, guided=False):
                     raise ValueError("duplicate schedule: choose an untried group or stop")
                 raise ValueError("illegal schedule: use legal_now size then listed warps, or one available route")
             raise ValueError("duplicate or illegal transform schedule")
-    i = next((i for i in reversed(range(len(history))) if history[i]["action"]["id"] == key), len(history)-1)
+    i = citation(history, key) - 1
     if value.get("evidence") != f"E{i+1}":
         raise InvalidFacts("expected latest relevant Visible observation")
     prior = history[i]
@@ -332,6 +336,13 @@ the stated issue. A numerically failing reduction may need a different reduction
 A local gain alone cannot qualify. The current best is provisional. A stop without a qualifying
 entry retains the original. Use observed errors and costs, never assume another trial will pass."""
 
+DIAGNOSTIC = MATCHED.replace('"hypothesis":"brief","risk":"brief"', '"hypothesis":"diagnosis code"') + """
+Diagnose a bottleneck before choosing an experiment. For an experiment, hypothesis MUST be one
+code from that region's diagnoses. Use the supplied E citation for that region. A competing
+region may cover more of the entry than one more tuning step. Logical bytes are static
+estimates, not hardware counters. Keep library boundaries, casts, and outside consumers intact.
+Never report invented performance. Do not include a rationale or other free text."""
+
 
 def compact(cuts, menu, history, state, hints):
     facts = {}
@@ -342,6 +353,17 @@ def compact(cuts, menu, history, state, hints):
             kernels=f["kernels"],
             inputs=[[x["shape"], x["dtype"], x["contiguous"]] for x in f["inputs"].values()],
         )
+        if "semantics" in f:
+            details = f["semantics"]
+            facts[key].update(
+                structures=details["structures"], broadcasts=details["broadcasts"],
+                axes=details["reduction_axes"], inputs_contract=[
+                    [name, x["stride"], x["storage"]] for name, x in f["inputs"].items()],
+                output=f["output"], boundary=details["tensors"][cut["row"]["escapes"][0]],
+                trace_us=f["activity_us"], share=f["activity_share"],
+                internal_write_bytes=details["internal_write_bytes"], risk=f["risk"],
+                diagnoses=f["hypothesis"]["diagnoses"],
+                cite=f"E{citation(history, key)}")
     visible = {}
     for i, row in enumerate(history, 1):
         event = dict(action=row["action"])
@@ -413,6 +435,8 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
     if version >= 7 and history and menu:
         default = default or menu[0]
         tiled = [a for a in menu if a["route"] == "tile"]
+        if version >= 13:
+            tiled = [a for a in tiled if a["id"] == default["id"]]
         if tiled and history[-1]["local"].get("kind") != "numeric":
             width = cuts[tiled[0]["id"]]["fact"]["block"]
             default = min(tiled, key=lambda a: (abs(a["rows"]*width-2048), abs(a["warps"]-4)))
@@ -476,7 +500,15 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
         return trial
     if mode in OFFLINE:
         return default
-    if matched and adaptive and history:
+    visited = {h["action"]["id"] for h in history}
+    competing = version >= 13 and any(a["id"] not in visited for a in menu)
+    if version >= 13 and history:
+        latest = history[-1]
+        if any(s.get("kind") in ("profiler_unavailable", "empty_trace", "execution_unconfirmed")
+               for s in (latest["local"], latest.get("entry", {}))):
+            state["reason"] = "observation_unavailable"
+            return default
+    if matched and adaptive and history and not competing:
         # Diversify beyond a single Visible win; neither Selection nor confirmation is observable here.
         viable = [t for t in history if screenable(t)]
         stable = [t for t in viable if all(t[k]["outcome"] == "confirmed_improvement" for k in ("local","entry"))]
@@ -519,6 +551,13 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
         if matched:
             payload["issue"] = ("numeric" if any(t["local"].get("kind")=="numeric" for t in history)
                                 else "unstable_screen" if future["submit"] else "no_qualifying_entry")
+        if version >= 13:
+            prompt = DIAGNOSTIC
+            if competing:
+                payload["issue"] = "competing_regions"
+            elif latest["local"]["outcome"] == "confirmed_improvement" and not screenable(latest):
+                payload["issue"] = "local_only"
+            state["issue"] = payload["issue"]
         if hints:
             memory["exposed"] = True
     else:
@@ -556,6 +595,10 @@ def choose(root, plan, cuts, history, calls, budget, replay, *, memory=None, tra
     def check(value):
         if compose:
             value = synthesis(value, menu, history, cuts, guided=version >= 10)
+            if version >= 13 and not value.get("stop"):
+                target = cuts[value["region"]]["fact"]
+                if value.get("hypothesis") not in target["hypothesis"]["diagnoses"]:
+                    raise InvalidFacts("cite a listed diagnosis of the selected region")
         elif adaptive:
             value = revision(value, menu, history)
         elif version >= 3:

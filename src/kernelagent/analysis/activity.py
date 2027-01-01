@@ -7,6 +7,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 
 
+CONTROL = "kernelagent.control"
+
+
+def prime_trace(guard, count):
+    """Known CUDA launches outside every measured scope, with a distinct correlation domain."""
+    import torch
+
+    with torch.profiler.record_function(CONTROL):
+        for _ in range(count):
+            guard.add_(1)
+    torch.cuda.synchronize()
+
+
 @contextmanager
 def capture_trace():
     import torch
@@ -46,6 +59,7 @@ def read_trace(trace, names):
 def attribute(events, names):
     """Inclusive per named scope. Each raw activity belongs at most once to any scope."""
     groups = defaultdict(list)
+    names = set(names) | {CONTROL}
     device = []
     for event in events:
         if event.get("ph") != "X":
@@ -84,9 +98,12 @@ def attribute(events, names):
 
     records = []
     unlinked = 0
-    for i, event in enumerate(device):
+    for event in device:
         args = event.get("args", {})
         links = launches.get(args.get("correlation")) or external.get(args.get("External id"))
+        if links == {frozenset((CONTROL,))}:
+            continue
+        i = len(records)
         if links and len(links) == 1:
             for label in next(iter(links)):
                 scopes[label]["activity_ids"].append(i)
@@ -96,6 +113,7 @@ def attribute(events, names):
                         "correlation": args.get("correlation"), "start_us": event["ts"], "duration_us": event["dur"]})
         if links and len(links) > 1:
             records[-1]["ambiguous_scopes"] = sorted(set.union(*(set(link) for link in links)))
+    scopes.pop(CONTROL, None)
     limitation = ("No CUDA activity recorded" if not records else
                   f"{unlinked} device events lack CPU correlation" if unlinked else None)
     for row in scopes.values():

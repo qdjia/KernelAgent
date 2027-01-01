@@ -736,6 +736,9 @@ def study(root, *, publish=None):
 
 def replay(root):
     protocol = read_checkpoint(root / "protocol.json")
+    if protocol["version"] == 13:
+        from benchmarks.semantic import evaluate
+        return evaluate(root, protocol)
     if protocol["version"] == 12:
         from benchmarks.matched import evaluate
         return evaluate(root, protocol)

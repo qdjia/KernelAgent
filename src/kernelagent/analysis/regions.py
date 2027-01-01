@@ -148,12 +148,18 @@ def normalize_entry(source, tree, fn, entry):
     return spec, body, text, origins
 
 
-def groups(blocks):
+def groups(blocks, *, split_shared=False):
     # Split at library calls and disconnected components. Never cut an expression.
     start = 0
     defined = set()
+    last_use = {name: i for i, b in enumerate(blocks) for name in b["uses"]} if split_shared else {}
     for i, b in enumerate(blocks):
         if defined and (b["library"] or not defined.intersection(b["uses"])):
+            # Split at escaping definitions so that each replacement exports only its last value.
+            for k in range(start, i - 1):
+                if last_use.get(blocks[k]["target"], -1) >= i:
+                    yield start, k + 1
+                    start = k + 1
             yield start, i
             start, defined = i, set()
         if b["library"]:
@@ -174,7 +180,7 @@ def extract(body, row):
     return prefix, function(row["inputs"], body[first:end] + tail)
 
 
-def analyze(spec, body, profile, *, programs=None):
+def analyze(spec, body, profile, *, programs=None, semantic=False):
     graph = profile["graph"]
     if "reason" in graph:
         raise ValueError(graph["reason"])
@@ -183,7 +189,11 @@ def analyze(spec, body, profile, *, programs=None):
     refs = {name: f"i{i}" for i, name in enumerate(spec["names"])}
     activities = profile["activities"]
     hot = []
-    for i, j in groups(blocks):
+    if semantic:
+        blocks = [dict(b, library=b["library"] or any(
+            isinstance(n, ast.Call) and n.func.attr in ("transpose", "contiguous")
+            for n in ast.walk(stmt.value))) for b, stmt in zip(blocks, body, strict=True)]
+    for i, j in groups(blocks, split_shared=semantic):
         part = blocks[i:j]
         lines = range(part[0]["start"], part[-1]["end"]+1)
         group = [n for n in nodes if n["line"] in lines]
@@ -224,6 +234,10 @@ def analyze(spec, body, profile, *, programs=None):
                                                                                      values[x]["storage"]))
                                for x in sorted(needed | inside)})
             config = reduction.CONFIG if any(n["operator"] in reduction.REDUCTIONS for n in group) else fusion.SCHEDULED
+            if semantic and config == fusion.SCHEDULED and any(
+                values[ref]["shape"] != values[last[0]]["shape"] for ref in needed
+            ):
+                config = reduction.BROADCAST
             try:
                 program = fusion.lower(extract(body, row)[1], "op", cut, config=config)
             except ValueError as exc:
@@ -231,7 +245,8 @@ def analyze(spec, body, profile, *, programs=None):
             else:
                 if programs is not None:
                     programs[i] = program
-                row["strategy"] = "row" if "anchor" in program else "pointwise"
+                row["strategy"] = ("broadcast" if config == reduction.BROADCAST else
+                                   "row" if "anchor" in program else "pointwise")
         if produced[-1] and len(last) == 1:
             refs[produced[-1]] = last[0]
     hot.sort(key=lambda r: -r["activity_us"])

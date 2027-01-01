@@ -192,21 +192,25 @@ def evaluate(root, protocol=None, assets=None):
     return report
 
 
-if __name__ == "__main__":
+def main(study, description, requests):
     import argparse
     import torch
 
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("root", type=Path)
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument(
         "--live",
         action="store_true",
         required=True,
-        help="authorize up to 24 planner requests",
+        help=f"authorize up to {requests} planner requests",
     )
     parser.add_argument("--publish", type=Path, required=True)
     args = parser.parse_args()
     with torch.no_grad(), cf.execution_lock(cf.discovery.GPU):
-        evaluate(args.root, assets=args.assets)
+        study(args.root, assets=args.assets)
     cf.study(args.root, publish=args.publish)
+
+
+if __name__ == "__main__":
+    main(evaluate, __doc__, 24)

@@ -227,6 +227,25 @@ class PortfolioTests(unittest.TestCase):
         self.assertIsNone(check([scope, event("cpu_op","## Call CompiledFxGraph hash ##",2),
                                  launch, target, event("cuda_driver","cuLaunchKernel",4,2), unrelated], True))
 
+        # The control may prove the collector is live. It cannot substitute for target work.
+        def receipt(events, n, count):
+            return dict(dispatch.extract(events, 0), ms=1, prime=n, control=count)
+
+        cold = receipt([scope, launch], 32, 0)
+        good = receipt([scope, launch, unrelated, target], 256, 1)
+        self.assertEqual(dispatch.validate([cold], ["target"], False), "profiler_unavailable")
+        self.assertIsNone(dispatch.validate([cold, good], ["target"], False))
+        for field, value in (("device", 1), ("grid", [2, 1, 1]), ("block", [64, 1, 1]), ("name", "other")):
+            changed = dict(good, work=[dict(good["work"][0], **{field: value})])
+            expected = dict(device=0, compiled=False, work={"target": dict(grid=[1]*3, block=[32,1,1])})
+            with self.subTest(field=field):
+                self.assertEqual(dispatch.validate([cold, changed], ["target"], False, expected=expected),
+                                 "dispatch_mismatch")
+        missing = receipt([scope, launch, unrelated], 256, 1)
+        self.assertEqual(dispatch.validate([cold, missing], ["target"], False), "execution_unconfirmed")
+        with self.assertRaises(ValueError):
+            dispatch.validate([cold, dict(good, control=2)], ["target"], False)
+
     def test_resealed_compiled_receipt_binds_schedule_binary_and_graph(self):
         from zipfile import ZipFile
         from kernelagent.runtime import inductor

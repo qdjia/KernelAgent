@@ -258,12 +258,12 @@ class FusionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, torch.no_grad():
             path = Path(tmp) / "op.py"
 
-            def generate(expr, args, params="x, w, r"):
+            def generate(expr, args, params="x, w, r", config=reduction.CONFIG):
                 source = f"import torch\ndef op({params}): return {expr}\n"
                 path.write_text(source)
                 base = load_entry(source, path, "op")
                 graph = profile_entry(base, path, args, graph=True)["graph"]
-                plan = lower(source, "op", graph, config=reduction.CONFIG)
+                plan = lower(source, "op", graph, config=config)
                 return base, emit(plan), "_ka_" + program_key(plan)
 
             def compile_fn(code, key):
@@ -276,6 +276,15 @@ class FusionTests(unittest.TestCase):
                              for shape in ((b, n), (n,), (b, 1)))
 
             settings = dict(rtol=.001, atol=.0001)
+            for dtype in (torch.float16, torch.float32):
+                for expr in ("(x - w) * r", "w * (x + r) + x"):
+                    args = tensors(13, 513, dtype)
+                    for weight in (args[1], args[1].unsqueeze(0)):
+                        inputs = (args[0], weight, args[2])
+                        base, source, key = generate(expr, inputs, config=reduction.BROADCAST)
+                        fused = compile_fn(source, key)
+                        torch.testing.assert_close(fused(*inputs), base(*inputs), rtol=0, atol=0)
+
             boundary = torch.tensor([[2048., -2049.], [1., 2.], [65504., -65504.],
                                      [2048., 0.125]], device="cuda")
             for op in ("sum", "mean"):

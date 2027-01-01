@@ -9,6 +9,8 @@ LEGACY = dict(backend="triton", generator=4, enable_fp_fusion=False, num_warps=W
 SINGLE = dict(LEGACY, generator=5,
               precision="cast to reduction dtype before FP32 accumulation; round every ATen half result")
 CONFIG = dict(SINGLE, generator=6, stages=2)
+BROADCAST = dict(CONFIG, generator=7, stages=0,
+                 precision="fp32 arithmetic, round at every ATen half result")
 REDUCTIONS = {"aten.amax.default": "amax", "aten.mean.dim": "mean", "aten.sum.dim_IntList": "sum"}
 UNARY = {"rsqrt", "sqrt", "reciprocal"}
 
@@ -92,6 +94,10 @@ def layout(graph, inputs, steps, config):
         if values[node["outputs"][0]]["shape"] != shapes[scope]:
             raise ValueError(f"{node['id']}: inconsistent broadcast")
         scopes.append(scope)
+    if config == BROADCAST:
+        if scopes[-1] != "element" or len(set(scopes[:len(inputs)])) < 2:
+            raise ValueError("broadcast requires a full matrix result and distinct operand roles")
+        return dict(anchor=anchor, axis=None, scopes=scopes, visible=launch, fixed_axes=fixed)
     if len(scopes) - 1 not in reduced:
         raise ValueError("requires a fresh output depending on the reduction")
     result = dict(anchor=anchor, axis=1, scopes=scopes, visible=launch)

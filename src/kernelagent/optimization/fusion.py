@@ -30,7 +30,7 @@ def lower(source, entry, graph, *, config=CURRENT):
                                   ast.comprehension, ast.Try, ast.With, ast.Match, ast.NamedExpr, ast.Lambda))
                    for n in ast.walk(fn))):
         raise ValueError("only a straight-line tensor entry with explicit arguments is supported")
-    row = config in (reduction.LEGACY, reduction.SINGLE, reduction.CONFIG)
+    row = config in (reduction.LEGACY, reduction.SINGLE, reduction.CONFIG, reduction.BROADCAST)
     extra = reduction.UNARY | {"mean", "sum", "square", "pow", "dtype"} if row else set()
     if config == reduction.CONFIG:
         extra.add("amax")

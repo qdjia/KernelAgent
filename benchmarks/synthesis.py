@@ -17,7 +17,6 @@ from kernelagent.capture.attention_capture import (
     load_smol,
 )
 from kernelagent.optimization.regions import splice
-from kernelagent.runtime.dispatch import PRIME
 from kernelagent.runtime.inputs import inputs_for, load_entry
 from kernelagent.runtime.trials import read_checkpoint
 
@@ -40,7 +39,7 @@ def design(model, records, version=9):
         pairs=SLOTS * cf.PAIR_CAP,
         horizons=list(cf.HORIZONS),
         direct_runs=2,
-        **({"priming_launches": PRIME} if version >= 9 else {}),
+        **({"priming_launches": 8} if version >= 9 else {}),
     )
 
 
@@ -123,11 +122,21 @@ def round_robin(path, state, protocol, records, *, decide=None):
         cf.seal(path / f"round-{turn}.json", proposals, live)
         for key in sorted(actions.keys() - trials.keys()):
             trials[key] = dict(visible=cf.trial(path, state, actions[key], "visible"))
+    all_actions = {first: public["observation"]["action"]}
+    all_actions.update({s["key"]: s["executed"] for p in arms.values() for s in p["trace"] if s["key"]})
+    # The strong reference is measured after both paths have sealed all Visible actions.
+    baseline = protocol.get("reference")
+    if baseline:
+        target = next(iter(cuts))
+        reference = dict(id=target, route=baseline)
+        key = cf.identity(splice(state["text"], [(cuts[target], reference)]))
+        arms[baseline] = dict(keys=[key], calls=[], trace=[])
+        if key not in trials:
+            trials[key] = dict(visible=cf.trial(path, state, reference, "visible"))
+        all_actions[key] = reference
     for p in arms.values():
         p["costs"] = call_metrics(p["calls"])
         p["valid"] = all(c["status"] == "validated" for c in p["calls"])
-    all_actions = {first: public["observation"]["action"]}
-    all_actions.update({s["key"]: s["executed"] for p in arms.values() for s in p["trace"] if s["key"]})
     if decide:
         choices, deployments = decide(path, state, arms, trials, all_actions)
     else:
@@ -564,7 +573,18 @@ def samples(task, assets):
                     hooks.enter_context(
                         projection.register_forward_hook(lambda mod, inputs, out: args.append(out.flatten(0, 1)))
                     )
-                if origin["site"] == "mlp_tail":
+                if origin["site"] == "decoder_join":
+                    skip = []
+                    hooks.enter_context(layer.post_attention_layernorm.register_forward_pre_hook(
+                        lambda mod, inputs: skip.append(inputs[0].flatten(0, 1))))
+
+                    def next_norm(mod, inputs, out):
+                        args.extend([layer.mlp.down_proj.weight, skip[0], mod.weight])
+                        outputs.append(out)
+
+                    following = model.model.layers[origin["layer"] + 1]
+                    hooks.enter_context(following.input_layernorm.register_forward_hook(next_norm))
+                elif origin["site"] == "mlp_tail":
                     def projected(mod, inputs, out):
                         args.append(mod.weight)
                         outputs.append(out)

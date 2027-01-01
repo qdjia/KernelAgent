@@ -939,6 +939,48 @@ class SharedMeasurementTests(unittest.TestCase):
             for secret in ("private","reserved","other-arm"):
                 self.assertNotIn(secret,str(api.call_args))
 
+    def test_shared_definition_exports_once(self):
+        from kernelagent.analysis.regions import groups, parse
+
+        for name in ("gate", "intermediate"):
+            source = f"""import torch
+def branch(x):
+    {name} = x.sigmoid() * x
+    second = {name} + x
+    normalized = torch.softmax(second, dim=-1)
+    return normalized * {name} + x
+"""
+            spec, *_ = parse(source, normalize=True)
+            self.assertEqual(list(groups(spec["blocks"], split_shared=True)),
+                             [(0, 1), (1, 2), (2, 3), (3, 4)])
+
+    def test_diagnosis_bound_to_visible_cut_before_dispatch(self):
+        from zipfile import ZipFile
+        from kernelagent.agent import regions
+        from kernelagent.optimization.regions import opportunities
+
+        with ZipFile("portfolio/semantic.zip") as z:
+            plan, profile, state = (json.loads(z.read(f"modulate/{k}.json"))["result"]
+                                    for k in ("plan", "profile", "state"))
+        cuts = opportunities(plan, profile)[1]
+        key, = cuts
+        self.assertIn("broadcast", cuts[key]["fact"]["semantics"]["structures"])
+        action = dict(region=key, transforms=[dict(rows=2), dict(warps=4)], evidence="E1")
+        plan.update(agent="adaptive", limit=3, model_limit=1, model="fake", pilot_ms=.1)
+        for diagnosis in ("broadcast_reuse", "reduction_order"):
+            with self.subTest(diagnosis=diagnosis), TemporaryDirectory() as tmp, patch(
+                    "kernelagent.agent.regions.model_settings", return_value=model_settings(planner_model="fake")), patch(
+                    "kernelagent.agent.decision.bounded_complete",
+                    return_value=ModelReply(json.dumps(dict(action, hypothesis=diagnosis)), {})) as api:
+                for replay in (False, True):
+                    calls, trace = [], []
+                    regions.choose(Path(tmp), plan, cuts, [state["observation"]], calls, 144, replay, trace=trace)
+                    self.assertEqual(calls[0]["status"] == "validated", diagnosis == "broadcast_reuse")
+                    self.assertEqual(trace[0]["proposed"] is not None, diagnosis == "broadcast_reuse")
+                self.assertEqual(api.call_count, 1)
+                for scene in ("selection", "final"):
+                    self.assertNotIn(plan["inputs"][scene][0]["digest"], str(api.call_args))
+
     def test_plan_generation_and_boundaries(self):
         from zipfile import ZipFile
         from kernelagent.agent import regions

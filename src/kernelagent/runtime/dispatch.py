@@ -4,20 +4,21 @@ import json
 from contextlib import contextmanager
 from time import perf_counter
 
-from kernelagent.analysis.activity import capture_trace, export_trace
+from kernelagent.analysis.activity import CONTROL, capture_trace, export_trace, prime_trace
 from kernelagent.analysis.graph import valid_time
 from kernelagent.runtime.triton import launch_block, row_anchor, row_schedule, warps
 
 LABEL = "kernelagent.candidate"
 # Long-lived CUDA processes on Windows can lose the first launches of a
 # Kineto session. Prime outside the marker. Only correlated work counts.
-PRIME = 8
+PRIMES = (32, 256)
+INCOMPLETE = ("empty_trace", "execution_unconfirmed")
 
 
-def extract(events, device):
+def extract(events, device, label=LABEL):
     """Link by CPU thread, nesting and unique driver correlation, never GPU time overlap."""
     spans = [e for e in events if e.get("ph") == "X"]
-    scopes = [e for e in spans if e.get("cat") == "user_annotation" and e["name"] == LABEL]
+    scopes = [e for e in spans if e.get("cat") == "user_annotation" and e["name"] == label]
     kernels = [e for e in spans if e.get("cat") == "kernel"]
     receipt = dict(device=device, scopes=len(scopes), kernels=len(kernels), launches=[], work=[])
     if len(scopes) != 1:
@@ -58,7 +59,7 @@ def extract(events, device):
 
 
 def verdict(receipt, symbols, fx, *, exact=False):
-    if "error" in receipt:
+    if "error" in receipt or (receipt.get("control") == 0 and not receipt["work"]):
         return "profiler_unavailable"
     launches, work = receipt["launches"], receipt["work"]
     if not receipt["scopes"] or not receipt["kernels"]:
@@ -94,6 +95,13 @@ def verdict(receipt, symbols, fx, *, exact=False):
         return "dispatch_mismatch"
     if fx and (not any(e["fx"] for e in launches) or exact and not all(e["fx"] for e in launches)):
         return "backend_fallback"
+    if receipt.get("control") == 0:
+        return "profiler_unavailable"
+
+
+def incomplete(row, symbols, fx, exact):
+    issue = verdict(row, symbols, fx, exact=exact)
+    return issue in INCOMPLETE or issue == "profiler_unavailable" and row.get("control") == 0
 
 
 def observe(fn, args, symbols, fx, *, exact=False, bind=False, reference=None):
@@ -104,31 +112,34 @@ def observe(fn, args, symbols, fx, *, exact=False, bind=False, reference=None):
     device = torch.cuda.current_device()
     guard = torch.zeros(1, device="cuda")
     attempts = []
-    for _ in range(2):
+    for prime in PRIMES:
         torch.cuda.synchronize()
         start = perf_counter()
         with capture_trace() as (trace, failure):
-            for _ in range(PRIME):
-                guard.add_(1)
-            torch.cuda.synchronize()
+            prime_trace(guard, prime)
             with observe_graphs(fx and bind) as graphs, torch.profiler.record_function(LABEL):
                 fn(*args)
             guard.add_(1)
             torch.cuda.synchronize()
-        row = (
-            dict(error="profiler_unavailable")
-            if failure
-            else extract(json.loads(export_trace(trace))["traceEvents"], device)
-        )
+        if failure:
+            row = dict(error="profiler_unavailable")
+        else:
+            events = json.loads(export_trace(trace))["traceEvents"]
+            row = extract(events, device)
+            # Count only distinct correlated device events from the separate add_ scope.
+            control = extract(events, device, CONTROL)
+            row["control"] = len({e["correlation"] for e in control["work"]
+                                  if e["device"] == device and e["duration_us"] > 0
+                                  and e["correlation"] is not None})
         if fx and bind and not failure:
             row["artifacts"] = graphs
             if reference is not None:
                 # Correctness may invoke the wrapper several times. Never collapse different graphs.
                 row["warm_graphs"] = reference[:1] if all(g == reference[0] for g in reference) else reference
-        row["prime"] = PRIME
+        row["prime"] = prime
         row["ms"] = (perf_counter() - start) * 1000
         attempts.append(row)
-        if verdict(row, symbols, fx, exact=exact) not in ("empty_trace", "execution_unconfirmed"):
+        if not incomplete(row, symbols, fx, exact):
             break
     return attempts
 
@@ -136,8 +147,12 @@ def observe(fn, args, symbols, fx, *, exact=False, bind=False, reference=None):
 def validate(attempts, symbols, fx, *, exact=False, expected=None):
     if not 1 <= len(attempts) <= 2 or any(not valid_time(r["ms"]) for r in attempts):
         raise ValueError("invalid confirmation budget")
-    for row in attempts:
-        if "prime" in row and row["prime"] != PRIME:
+    for i, row in enumerate(attempts):
+        if "control" in row:
+            if (row.get("prime") != PRIMES[i] or type(row["control"]) is not int
+                    or not 0 <= row["control"] <= min(row["prime"], row["kernels"] - len(row["work"]))):
+                raise ValueError("invalid control activity")
+        elif row.get("prime", 8) != 8 and not ("error" in row and row["prime"] == PRIMES[i]):
             raise ValueError("invalid trace priming")
         if "error" in row:
             if row["error"] != "profiler_unavailable" or set(row) - {"error", "ms", "prime"}:
@@ -152,7 +167,7 @@ def validate(attempts, symbols, fx, *, exact=False, expected=None):
         if any(type(x) is not int or x < 0 for x in counters) or len(row["work"]) > row["kernels"]:
             raise ValueError("invalid dispatch counters")
     for row in attempts[:-1]:
-        if verdict(row, symbols, fx, exact=exact) not in ("empty_trace", "execution_unconfirmed"):
+        if not incomplete(row, symbols, fx, exact):
             raise ValueError("unexpected dispatch retry")
     issue = verdict(attempts[-1], symbols, fx, exact=exact or (expected and expected.get("whole")))
     return issue or (mismatch(attempts[-1], expected) if expected else None)

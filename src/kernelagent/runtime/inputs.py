@@ -461,7 +461,7 @@ def profile_entry(function, filename, inputs, *, repeats=3, execution=False, gra
     from contextlib import contextmanager
     from time import perf_counter
 
-    from kernelagent.analysis.activity import capture_trace, read_trace
+    from kernelagent.analysis.activity import capture_trace, prime_trace, read_trace
 
     labels, dispatches, invocations = {}, [], []
 
@@ -510,7 +510,10 @@ def profile_entry(function, filename, inputs, *, repeats=3, execution=False, gra
                                                         and arg.untyped_storage().data_ptr() not in storage]})
             return output
 
+    guard = torch.zeros(1, device="cuda") if torch.cuda.is_available() else None
     with capture_trace() as (trace, failure):
+        if guard is not None and not failure:
+            prime_trace(guard, 64)
         for _ in range(repeats):
             ordinal = 0
             if graph and not failure_reason:

@@ -27,6 +27,7 @@ flowchart LR
 
 ```powershell
 # 在仓库根目录，无需 GPU、模型权重或 API。保留 portfolio 下的历史依赖包。
+uv run --locked --isolated python -m benchmarks.counterfactual portfolio/semantic.zip
 uv run --locked --isolated python -m benchmarks.counterfactual portfolio/matched.zip
 uv run --locked --isolated python -m benchmarks.counterfactual portfolio/economy.zip
 uv run --locked --isolated python -m benchmarks.counterfactual portfolio/confirmation.zip
@@ -44,7 +45,7 @@ uv run --no-sync kernelagent optimize verify results/agent12
 
 在运行目录查看 `region.json` 的 `decisions`、`trials`、`reason` 和 `economics`。只有 `recommended=true` 时才在根目录发布 `experiment.py` 和 `experiment.diff`。复制前者可导出实现，保留相同的 PyTorch、Triton、设备和输入契约。对可重新生成输入的可信推荐运行 `uv run --no-sync kernelagent optimize rebuild results/agent12`。候选子目录仅供审查。
 
-**验证执行**　用 Kineto 将标记范围内同线程的 CUDA 启动按 correlation ID 连到设备活动。Triton 核对调用次数、源码与编译身份、符号、grid、线程块和 warp 配置。Inductor 检查编译图数和 FX 调用范围，允许一次图执行包含多个 Kernel。空记录或关联缺失只复核一次。长进程中曾观察到追踪开头的几次启动没有设备记录，因此在标记外先发出 8 次小操作。它们不参与执行确认或 CUDA Events 计时。归档保留关联凭据，不能从中重建整条原始时间线。
+**验证执行**　用 Kineto 将标记范围内同线程的 CUDA 启动按 correlation ID 连到设备活动。Triton 核对调用次数、源码与编译身份、符号、grid、线程块和 warp 配置。Inductor 检查编译图数和 FX 调用范围，允许一次图执行包含多个 Kernel。空记录或关联缺失只复核一次。Windows 长进程可能缺失追踪开头的设备记录。基线在独立范围预热 64 次，候选在独立范围用 32 次 CUDA 加法自检，仅在关联不完整时再用 256 次。自检不参与目标身份确认、区域耗时或 CUDA Events 计时。自检和目标均无记录时标记采集不可用。旧包按原协议核验。归档保留关联凭据，不能从中重建整条原始时间线。
 
 新任务采用 v12，旧归档按原协议复算。零时长活动无效，完整替换核对全部启动，部分替换允许入口的其他辅助计算。程序从冻结的输入端口、设备编号、生成符号和调度参数推导各场景的启动形状，部署与重建分别核对。Inductor 在追踪前和追踪中交叉核对实际调用包装器的 FX 缓存键与生成符号。无法观测的外部库路径不计为已确认。旧记录没有设备编号时，固定对照只能交叉核对独立局部追踪。这些检查用于发现证据矛盾，无法鉴定采集机器的真实性。
 
@@ -59,6 +60,25 @@ uv run --no-sync kernelagent optimize verify results/agent12
 - **启动**　以原实现的 Visible 延迟乘预计调用次数，估算在原延迟不变且候选耗时为零时最多能节省的时间。v12 仅将它与下一次 Visible 实验的同机历史中位数（2,248 ms）比较。这个预算启发式不能证明一定亏损。selection 和 feedback 保留显式请求行为。
 - **继续**　局部与完整入口都通过初筛才计入暂定最快实现，仍不能抵扣上述上限。单条稳定结果旁还有可试配置时，先试一个不同的本地配置；已有多个入围选项且其中一个稳定，或历史方案本次重新入围时，可提前送审。数值失败、候选冲突等有选择的情况才考虑请求模型。下一条路径的估计包含 Visible、Selection，尚无可送审路径时再计确认、Final 与重建。模型等待另计。已花费时间只影响总账。估计取自 v10 同机小样本，不能替代实测。
 - **部署**　新进程确认、Final 与独立重建有否决权。已完成搜索后按部署启动和稳态差额决定是否替换。完整投资回本量 `full_payback` 另计已发生的搜索、API、确认、Final 和重建。中断丢失的墙钟保持未知。
+
+### 从陌生代码找到可测的改动
+
+先看 `region.json` 的 `hotspots` 和 `regions`。按源码行和图依赖分段，库调用保留，共享结果只能从边界输出。检查 `skip` 可看到跳过的原因。按可归因的单次 GPU 活动时长乘以「可能省去的启动比例 + 内部写回和一次重读占逻辑流量的比例」排序，逐元素除以 2，含归约除以 3。最多保留三个区域。逻辑字节、算术强度和瓶颈假设均为估算，不代表实测带宽或加速比。只在支持的连续二维 FP16/FP32 输入上生成行融合，宽度不超过 4096，可广播列向量、行向量或每特征权重。浮点顺序和每步半精度舍入仍须验证。
+
+[三项新入口与实测证据](portfolio/semantic.zip)使用 SmolLM2-135M-Instruct 的 Prefill 输入。前两项使用真实激活构造新计算，第三项提取第 12 层 MLP 门控至下一层输入归一化，包含投影与残差，边界输出逐元素对齐。下表是首个候选在 Visible 上的完整入口点估计，单位 µs。配对加速比按逐轮比值汇总。
+
+| 入口 | 可执行区域 | 原实现 → 候选 | 结果 |
+|---|---:|---:|---|
+| modulate | 1 | 38.96 → 26.62 | FP16 特征广播门控从四次启动融合到一次，Selection 局部收益不足 |
+| pool | 2 | 85.53 → 96.74 | 保留 Softmax，前后区域各自尝试，测量不确定 |
+| join | 2 | 142.62 → 100.20 | 优先替换残差归一化，两次新进程确认均不稳定 |
+
+关闭经验迁移。相同控制器下，本地策略和模型策略均交付 0/3，按各自路径累计成本为 80.82 和 62.34 秒。模型两次提前停止，另一个任务两次调度无效后使用默认方案。固定编译首选区域的 Inductor 对照也交付 0/3。没有新增部署收益或可报告的回本次数。复算时按区域排名查看候选的 `observations`，用候选 ID 在包内定位 `experiment.diff` 和配对记录。包中试验代码不代表发布推荐。
+
+```powershell
+# 真实采集需要已固定的本地权重和 API，最多六次请求。中断后保持目录和参数不变。
+uv run --no-sync --env-file .env python -m benchmarks.semantic results/semantic-new --assets results/model-assets --live --publish results/semantic-new.zip
+```
 
 ### 模型改变了哪些决策
 

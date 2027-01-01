@@ -26,7 +26,7 @@ SCENES = ("visible", "selection", "final")
 
 
 def run(root, source, entry=None, constraints=None, settings=None, *, captured=None, origin=None,
-        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=12, model_limit=None):
+        reference=None, agent="local", limit=3, pair_budget=None, expected_calls=100000, memory=None, version=13, model_limit=None):
     begin = perf_counter()
     import torch
 
@@ -474,7 +474,7 @@ def verify(root):
     if "version" not in plan:
         from kernelagent.studies.discovery import verify as legacy
         return legacy(root)
-    if (plan["version"] not in (2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+    if (plan["version"] not in range(2, 14)
             or (plan["version"] >= 4 and type(plan.get("memory")) is not bool)
             or (plan["version"] < 4 and "memory" in plan)
             or plan["contract"] != 22 or plan["compiler"]["expected_calls"] != plan["expected_calls"]
@@ -589,6 +589,11 @@ def brief(root, result):
     )
     if "confirmation" in result:
         summary["confirmation"] = result["confirmation"]["reason"]
+    if result["regions"] and "hypothesis" in result["regions"][0]:
+        summary["opportunities"] = [
+            {k:r[k] for k in ("id","source_lines","priority","activity_us","kernels","hypothesis")}
+            for r in result["regions"]
+        ]
     if key:
         action = next(t for t in result["trials"] if t["id"] == key).get("action")
         summary.update(
